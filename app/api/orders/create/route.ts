@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-import { supabaseAdmin } from "@/lib/supabase-admin";
+import {
+  getSupabaseAdmin,
+  isSupabaseAdminConfigured,
+} from "@/lib/supabase-admin";
 import { normalizePhone } from "@/lib/phone";
 import {
   CartLine,
@@ -16,14 +19,14 @@ async function getUserFromAuthHeader(req: NextRequest) {
   const token = auth.startsWith("Bearer ") ? auth.slice(7) : null;
   if (!token) return null;
 
-  const client = createClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    {
-      global: { headers: { Authorization: `Bearer ${token}` } },
-      auth: { persistSession: false, autoRefreshToken: false },
-    }
-  );
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const anon = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!url || !anon) return null;
+
+  const client = createClient(url, anon, {
+    global: { headers: { Authorization: `Bearer ${token}` } },
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
   const { data, error } = await client.auth.getUser();
   if (error || !data.user) return null;
   return data.user;
@@ -35,6 +38,14 @@ async function getUserFromAuthHeader(req: NextRequest) {
  */
 export async function POST(req: NextRequest) {
   try {
+    if (!isSupabaseAdminConfigured()) {
+      return NextResponse.json(
+        { ok: false, error: "Supabase не настроен" },
+        { status: 503 }
+      );
+    }
+    const supabaseAdmin = getSupabaseAdmin();
+
     const user = await getUserFromAuthHeader(req);
     if (!user) {
       return NextResponse.json(

@@ -1,5 +1,4 @@
-import { isSupabaseAdminConfigured, supabaseAdmin } from "@/lib/supabase-admin";
-import { categories as mockCategories, products as mockProducts } from "@/lib/mockData";
+import { isSupabaseAdminConfigured, getSupabaseAdmin } from "@/lib/supabase-admin";
 
 export type CatalogProduct = {
   id: string;
@@ -14,23 +13,25 @@ export type CatalogProduct = {
 };
 
 /**
- * Single source of truth for guest + client pharmacy listings.
- * Always: is_active = true (aligned with «аптека» /catalog).
+ * Guest + client pharmacy listings.
+ * Without Supabase config returns empty catalog (not mock-as-real).
  */
 export async function loadCatalogProducts(): Promise<{
   categories: { id: string; name: string }[];
   products: CatalogProduct[];
+  unavailable?: boolean;
 }> {
   try {
     if (!isSupabaseAdminConfigured()) {
-      return {
-        categories: mockCategories,
-        products: mockProducts as unknown as CatalogProduct[],
-      };
+      return { categories: [], products: [], unavailable: true };
     }
-    const { data: products, error } = await supabaseAdmin
+
+    const sb = getSupabaseAdmin();
+    const { data: products, error } = await sb
       .from("products")
-      .select("id, name, price, image_url, category, short_desc, full_desc, stock, is_active")
+      .select(
+        "id, name, price, image_url, category, short_desc, full_desc, stock, is_active"
+      )
       .eq("is_active", true)
       .order("name", { ascending: true })
       .limit(10000);
@@ -38,10 +39,7 @@ export async function loadCatalogProducts(): Promise<{
     if (error) throw error;
 
     if (!products?.length) {
-      return {
-        categories: mockCategories,
-        products: mockProducts as unknown as CatalogProduct[],
-      };
+      return { categories: [], products: [] };
     }
 
     const categories = Array.from(
@@ -54,9 +52,6 @@ export async function loadCatalogProducts(): Promise<{
     return { categories, products: products as CatalogProduct[] };
   } catch (err: any) {
     console.error("loadCatalogProducts:", err?.message || err);
-    return {
-      categories: mockCategories,
-      products: mockProducts as unknown as CatalogProduct[],
-    };
+    return { categories: [], products: [], unavailable: true };
   }
 }

@@ -191,12 +191,53 @@ function httpsGetJson(
   });
 }
 
+async function loadMockCatalog(): Promise<OnecRawItem[]> {
+  const fs = await import("node:fs/promises");
+  const path = await import("node:path");
+  const file = path.join(process.cwd(), "fixtures", "onec_sample.json");
+  const text = await fs.readFile(file, "utf8");
+  const parsed = JSON.parse(text);
+  if (!Array.isArray(parsed)) {
+    throw new Error("fixtures/onec_sample.json должен быть массивом");
+  }
+  // Normalize fixture shape (Warehouse/Stock) → live API shape (Склады)
+  return parsed.map((row: any) => ({
+    Id: row.Id,
+    Name: row.Name,
+    Price: row.Price,
+    Склады: row.Склады
+      ? row.Склады
+      : row.Warehouse
+        ? [
+            {
+              Sklad: String(row.Warehouse),
+              Ostatok: Number(row.Stock ?? 0) || 0,
+            },
+          ]
+        : [],
+  }));
+}
+
 export async function fetchOnecCatalog(opts?: {
   baseUrl?: string;
   user?: string;
   pass?: string;
   timeoutMs?: number;
 }): Promise<{ rawCount: number; products: NormalizedOnecProduct[]; raw: OnecRawItem[] }> {
+  const mock =
+    process.env.ONEC_MOCK === "1" ||
+    process.env.ONEC_MOCK === "true" ||
+    process.env.ONEC_MOCK === "yes";
+
+  if (mock) {
+    const raw = await loadMockCatalog();
+    return {
+      rawCount: raw.length,
+      products: mergeOnecItems(raw),
+      raw,
+    };
+  }
+
   const baseUrl = (opts?.baseUrl || process.env.ONEC_BASE_URL || "").replace(
     /\/$/,
     ""

@@ -10,23 +10,28 @@ const PRODUCT_CHUNK = 200;
 const STOCK_CHUNK = 500;
 /** Refuse deactivate/stock wipe if 1C unique catalog is suspiciously small */
 const MIN_CATALOG_FOR_DEACTIVATE = 50;
+/** Abort write sync if too many actives would be deactivated (partial/corrupt feed) */
+const MAX_DEACTIVATE_RATIO = 0.25;
 
 export type SyncCatalogOptions = {
   dryRun?: boolean;
-  /** Soft-deactivate products that have external_id_1c but are missing from 1C */
   deactivateMissing?: boolean;
-  /** Also refresh product_stocks by matching warehouse names */
   syncWarehouseStocks?: boolean;
-  /** Pass full raw JSON into update_stocks_from_1c RPC when available */
   callStocksRpc?: boolean;
 };
 
 export type SyncCatalogResult = {
   ok: boolean;
   dryRun: boolean;
+  supabaseProductCount: number;
+  supabaseWithExternalId: number;
+  supabaseWithoutExternalId: number;
   onecRawCount: number;
   onecUniqueCount: number;
   onecDuplicateIdGroups: number;
+  matchedCount: number;
+  priceChangedCount: number;
+  stockChangedCount: number;
   toInsert: number;
   toUpdate: number;
   toDeactivate: number;
@@ -39,6 +44,7 @@ export type SyncCatalogResult = {
   stocksRpcError?: string;
   queueLogError?: string;
   legacyIdMatches: number;
+  deactivateBlocked?: boolean;
   sampleInserts: string[];
   sampleUpdates: string[];
   sampleDeactivates: string[];
@@ -50,6 +56,9 @@ type ExistingProduct = {
   id: string;
   external_id_1c: string | null;
   is_active: boolean | null;
+  name?: string | null;
+  price?: number | null;
+  stock?: number | null;
 };
 
 function chunk<T>(arr: T[], size: number): T[][] {
@@ -69,7 +78,6 @@ function normalizeWhName(name: string): string {
 
 function looksLikeOnecCode(id: string): boolean {
   if (!id) return false;
-  // Standard UUID → site PK, not a 1C code
   if (
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
   ) {
@@ -78,7 +86,6 @@ function looksLikeOnecCode(id: string): boolean {
   return true;
 }
 
-/** In-process mutex so overlapping syncs on one instance don't race. */
 let syncLock: Promise<void> | null = null;
 
 async function withSyncLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -86,7 +93,7 @@ async function withSyncLock<T>(fn: () => Promise<T>): Promise<T> {
     try {
       await syncLock;
     } catch {
-      /* previous failed — continue */
+      /* previous failed */
     }
   }
   let release!: () => void;
@@ -110,7 +117,7 @@ async function loadAllProducts(
   for (;;) {
     const { data, error } = await sb
       .from("products")
-      .select("id, external_id_1c, is_active")
+      .select("id, external_id_1c, is_active, name, price, stock")
       .order("id", { ascending: true })
       .range(from, from + pageSize - 1);
     if (error) throw error;
@@ -133,7 +140,6 @@ async function loadWarehouses(
   return (data || []) as { id: string; name: string }[];
 }
 
-/** Exact normalized name only — skip ambiguous / partial matches. */
 function matchWarehouseId(
   onecName: string,
   warehouses: { id: string; name: string }[]
@@ -149,9 +155,15 @@ function emptyResult(dryRun: boolean): SyncCatalogResult {
   return {
     ok: false,
     dryRun,
+    supabaseProductCount: 0,
+    supabaseWithExternalId: 0,
+    supabaseWithoutExternalId: 0,
     onecRawCount: 0,
     onecUniqueCount: 0,
     onecDuplicateIdGroups: 0,
+    matchedCount: 0,
+    priceChangedCount: 0,
+    stockChangedCount: 0,
     toInsert: 0,
     toUpdate: 0,
     toDeactivate: 0,
@@ -200,11 +212,16 @@ async function syncCatalogFromOnecUnlocked(
     }
 
     const existing = await loadAllProducts(sb);
+    result.supabaseProductCount = existing.length;
+    result.supabaseWithExternalId = existing.filter((r) => r.external_id_1c)
+      .length;
+    result.supabaseWithoutExternalId =
+      result.supabaseProductCount - result.supabaseWithExternalId;
+
     const byExternal = new Map<string, ExistingProduct>();
     const byLegacyId = new Map<string, ExistingProduct>();
     for (const row of existing) {
       if (row.external_id_1c) byExternal.set(String(row.external_id_1c), row);
-      // Legacy dangerous sync used 1C Id as products.id (not a UUID)
       if (row.id && looksLikeOnecCode(row.id)) {
         byLegacyId.set(String(row.id), row);
       }
@@ -216,12 +233,13 @@ async function syncCatalogFromOnecUnlocked(
       product: NormalizedOnecProduct;
       id: string;
       backfillExternalId?: boolean;
+      existing?: ExistingProduct;
     }[] = [];
 
     for (const p of products) {
       const found = byExternal.get(p.externalId);
       if (found) {
-        toUpdate.push({ product: p, id: found.id });
+        toUpdate.push({ product: p, id: found.id, existing: found });
         continue;
       }
       const legacy = byLegacyId.get(p.externalId);
@@ -231,23 +249,38 @@ async function syncCatalogFromOnecUnlocked(
           product: p,
           id: legacy.id,
           backfillExternalId: !legacy.external_id_1c,
+          existing: legacy,
         });
-        // Prevent treating as missing later if external_id was empty
         byExternal.set(p.externalId, legacy);
         continue;
       }
       toInsert.push(p);
     }
 
+    let priceChangedCount = 0;
+    let stockChangedCount = 0;
+    for (const u of toUpdate) {
+      const prev = u.existing;
+      if (!prev) continue;
+      if (Number(prev.price ?? 0) !== Number(u.product.price)) {
+        priceChangedCount += 1;
+      }
+      if (Number(prev.stock ?? 0) !== Number(u.product.stock)) {
+        stockChangedCount += 1;
+      }
+    }
+    result.priceChangedCount = priceChangedCount;
+    result.stockChangedCount = stockChangedCount;
+    result.matchedCount = toUpdate.length;
+
     const catalogReliable = products.length >= MIN_CATALOG_FOR_DEACTIVATE;
-    const toDeactivate =
+    let toDeactivate =
       deactivateMissing && catalogReliable
         ? existing.filter((r) => {
             const ext = r.external_id_1c ? String(r.external_id_1c) : "";
             if (ext) {
               return !onecIds.has(ext) && r.is_active !== false;
             }
-            // Legacy row keyed by id=1C code
             if (looksLikeOnecCode(r.id)) {
               return !onecIds.has(r.id) && r.is_active !== false;
             }
@@ -255,9 +288,43 @@ async function syncCatalogFromOnecUnlocked(
           })
         : [];
 
+    const activeLinked = existing.filter(
+      (r) =>
+        r.is_active !== false &&
+        (Boolean(r.external_id_1c) || looksLikeOnecCode(r.id))
+    ).length;
+    const potentialDeactivate = toDeactivate.length;
+    const deactivateRatio =
+      activeLinked > 0 ? potentialDeactivate / activeLinked : 0;
+    if (potentialDeactivate > 0 && deactivateRatio > MAX_DEACTIVATE_RATIO) {
+      result.deactivateBlocked = true;
+      result.queueLogError = `deactivate blocked: ${potentialDeactivate}/${activeLinked} (${(deactivateRatio * 100).toFixed(1)}%) > ${MAX_DEACTIVATE_RATIO * 100}% — требуется ручная проверка`;
+      result.toInsert = toInsert.length;
+      result.toUpdate = toUpdate.length;
+      result.toDeactivate = potentialDeactivate;
+      result.sampleInserts = toInsert
+        .slice(0, 8)
+        .map((p) => `${p.externalId} · ${p.name}`);
+      result.sampleUpdates = toUpdate
+        .slice(0, 8)
+        .map((u) => `${u.product.externalId} · ${u.product.name}`);
+      result.sampleDeactivates = toDeactivate
+        .slice(0, 8)
+        .map((r) => String(r.external_id_1c || r.id));
+      if (!dryRun) {
+        result.error = result.queueLogError;
+        result.ok = false;
+        return result;
+      }
+      // dry-run keeps counts but will not apply deactivates on a later write
+      toDeactivate = [];
+    }
+
     result.toInsert = toInsert.length;
     result.toUpdate = toUpdate.length;
-    result.toDeactivate = toDeactivate.length;
+    if (!result.deactivateBlocked) {
+      result.toDeactivate = toDeactivate.length;
+    }
     result.sampleInserts = toInsert
       .slice(0, 8)
       .map((p) => `${p.externalId} · ${p.name}`);
@@ -269,18 +336,18 @@ async function syncCatalogFromOnecUnlocked(
       .map((r) => String(r.external_id_1c || r.id));
     result.ok = true;
 
-    if (!catalogReliable && deactivateMissing) {
+    if (!catalogReliable && deactivateMissing && !result.queueLogError) {
       result.queueLogError = `deactivate skipped: unique catalog ${products.length} < ${MIN_CATALOG_FOR_DEACTIVATE}`;
     }
 
     if (dryRun) {
-      result.stocksRpc = callStocksRpc ? "dry_run" : "skipped";
+      // Dry-run: no writes, no OpenAI, no 1C create_doc
+      result.stocksRpc = "dry_run";
       return result;
     }
 
     const now = new Date().toISOString();
 
-    // Inserts — conflict-safe (concurrent sync / race → DO NOTHING)
     for (const batch of chunk(toInsert, PRODUCT_CHUNK)) {
       const rows = batch.map((p) => ({
         external_id_1c: p.externalId,
@@ -299,7 +366,6 @@ async function syncCatalogFromOnecUnlocked(
       result.inserted += rows.length;
     }
 
-    // Updates by id — never touch image_url / descriptions
     for (const batch of chunk(toUpdate, 50)) {
       const outcomes = await Promise.all(
         batch.map(({ product: p, id, backfillExternalId }) => {
@@ -320,7 +386,6 @@ async function syncCatalogFromOnecUnlocked(
       result.updated += batch.length;
     }
 
-    // Soft-deactivate missing from 1C
     for (const batch of chunk(toDeactivate, PRODUCT_CHUNK)) {
       const ids = batch.map((r) => r.id);
       const { error } = await sb
@@ -331,7 +396,6 @@ async function syncCatalogFromOnecUnlocked(
       result.deactivated += ids.length;
     }
 
-    // Refresh id map after inserts for stock rows
     const refreshed = await loadAllProducts(sb);
     const productIdByExternal = new Map<string, ExistingProduct>();
     for (const row of refreshed) {
@@ -352,7 +416,6 @@ async function syncCatalogFromOnecUnlocked(
           updated_at: string;
         }
       >();
-
       const syncedProductIds = new Set<string>();
 
       for (const p of products) {
@@ -375,7 +438,6 @@ async function syncCatalogFromOnecUnlocked(
         }
       }
 
-      // Clear stale positive stock for synced products, then upsert current
       const syncedIds = Array.from(syncedProductIds);
       for (const batch of chunk(syncedIds, STOCK_CHUNK)) {
         const { error, count } = await sb
@@ -419,6 +481,8 @@ async function syncCatalogFromOnecUnlocked(
         inserted: result.inserted,
         updated: result.updated,
         deactivated: result.deactivated,
+        price_changed: result.priceChangedCount,
+        stock_changed: result.stockChangedCount,
         stocks_upserted: result.stocksUpserted,
         stocks_zeroed: result.stocksZeroed,
         stocks_rpc: result.stocksRpc,
@@ -458,7 +522,7 @@ async function syncCatalogFromOnecUnlocked(
         },
       });
     } catch {
-      // ignore logging failure
+      /* ignore */
     }
     return result;
   }

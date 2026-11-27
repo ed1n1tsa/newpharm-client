@@ -1,62 +1,65 @@
-import { NextRequest, NextResponse } from 'next/server'
-import { supabaseAdmin } from '@/lib/supabase-admin'
-import { products as mockProducts } from '@/lib/mockData'
-import { brandOf } from '@/lib/product-brand'
+import { NextRequest, NextResponse } from "next/server";
+import {
+  getSupabaseAdmin,
+  isSupabaseAdminConfigured,
+} from "@/lib/supabase-admin";
+import { brandOf } from "@/lib/product-brand";
 
-export const dynamic = 'force-dynamic'
+export const dynamic = "force-dynamic";
 
 function normalize(q: string) {
-  return q.trim().replace(/\s+/g, ' ')
+  return q.trim().replace(/\s+/g, " ");
 }
 
 export async function GET(req: NextRequest) {
-  const q = normalize(req.nextUrl.searchParams.get('q') || '')
-  const limit = Math.min(20, Math.max(1, Number(req.nextUrl.searchParams.get('limit') || 5)))
+  const q = normalize(req.nextUrl.searchParams.get("q") || "");
+  const limit = Math.min(
+    20,
+    Math.max(1, Number(req.nextUrl.searchParams.get("limit") || 5))
+  );
 
   if (q.length < 2) {
-    return NextResponse.json({ q, total: 0, items: [] })
+    return NextResponse.json({ q, total: 0, items: [] });
+  }
+
+  if (!isSupabaseAdminConfigured()) {
+    return NextResponse.json({
+      q,
+      total: 0,
+      items: [],
+      unavailable: true,
+    });
   }
 
   try {
-    const { data, error, count } = await supabaseAdmin
-      .from('products')
-      .select('id, name, price, image_url, category, short_desc', { count: 'exact' })
-      .eq('is_active', true)
-      .ilike('name', `%${q}%`)
-      .order('name', { ascending: true })
-      .limit(limit)
-
-    if (error) throw error
-
-    if (data?.length) {
-      return NextResponse.json({
-        q,
-        total: count ?? data.length,
-        items: data.map((p) => ({
-          id: String(p.id),
-          name: p.name,
-          brand: brandOf(p.name, p.category),
-          price: Number(p.price) || 0,
-          image_url: p.image_url || null,
-        })),
+    const { data, error, count } = await getSupabaseAdmin()
+      .from("products")
+      .select("id, name, price, image_url, category, short_desc", {
+        count: "exact",
       })
-    }
-  } catch (err: any) {
-    console.error('products/search:', err?.message || err)
-  }
+      .eq("is_active", true)
+      .ilike("name", `%${q}%`)
+      .order("name", { ascending: true })
+      .limit(limit);
 
-  // Fallback: mock catalog for empty DB / offline
-  const lower = q.toLowerCase()
-  const matched = mockProducts.filter((p) => p.title.toLowerCase().includes(lower))
-  return NextResponse.json({
-    q,
-    total: matched.length,
-    items: matched.slice(0, limit).map((p) => ({
-      id: String(p.id),
-      name: p.title,
-      brand: brandOf(p.title),
-      price: p.price,
-      image_url: p.image || null,
-    })),
-  })
+    if (error) throw error;
+
+    return NextResponse.json({
+      q,
+      total: count ?? data?.length ?? 0,
+      items: (data || []).map((p) => ({
+        id: String(p.id),
+        name: p.name,
+        brand: brandOf(p.name, p.category),
+        price: Number(p.price) || 0,
+        image_url: p.image_url || null,
+      })),
+    });
+  } catch (err: any) {
+    console.error("products/search:", err?.message || err);
+    return NextResponse.json(
+      { q, total: 0, items: [], error: "search_unavailable" },
+      { status: 503 }
+    );
+  }
 }

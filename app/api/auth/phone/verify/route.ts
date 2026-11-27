@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { normalizePhone } from "@/lib/phone";
 import { ensurePhoneUser, phoneEmail } from "@/lib/phone-auth-user";
-import { supabaseAdmin } from "@/lib/supabase-admin";
+import {
+  getSupabaseAdmin,
+  isSupabaseAdminConfigured,
+} from "@/lib/supabase-admin";
 import { verifyOtp } from "@/lib/otp-store";
 
 export const runtime = "nodejs";
@@ -12,6 +15,14 @@ export const runtime = "nodejs";
  */
 export async function POST(req: NextRequest) {
   try {
+    if (!isSupabaseAdminConfigured()) {
+      return NextResponse.json(
+        { ok: false, error: "Supabase не настроен" },
+        { status: 503 }
+      );
+    }
+    const supabaseAdmin = getSupabaseAdmin();
+
     const body = await req.json();
     const phone = normalizePhone(String(body.phone || ""));
     const fullName = String(body.full_name || "").trim();

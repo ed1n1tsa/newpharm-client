@@ -5,9 +5,15 @@ import { useState } from 'react';
 type SyncResult = {
   ok?: boolean;
   dryRun?: boolean;
+  supabaseProductCount?: number;
+  supabaseWithExternalId?: number;
+  supabaseWithoutExternalId?: number;
   onecRawCount?: number;
   onecUniqueCount?: number;
   onecDuplicateIdGroups?: number;
+  matchedCount?: number;
+  priceChangedCount?: number;
+  stockChangedCount?: number;
   toInsert?: number;
   toUpdate?: number;
   toDeactivate?: number;
@@ -19,6 +25,7 @@ type SyncResult = {
   stocksRpc?: string;
   stocksRpcError?: string;
   legacyIdMatches?: number;
+  deactivateBlocked?: boolean;
   partial?: boolean;
   queueLogError?: string;
   sampleInserts?: string[];
@@ -41,15 +48,18 @@ export default function IntegrationPage() {
     const r = data.details || data;
     const lines = [
       dryRun ? '📋 Dry-run (запись в БД не выполнялась)' : '✅ Безопасный sync выполнен',
+      `Supabase: ${r.supabaseProductCount ?? '—'} (с external_id: ${r.supabaseWithExternalId ?? '—'}, без: ${r.supabaseWithoutExternalId ?? '—'})`,
       `1С сырых строк: ${r.onecRawCount ?? '—'}`,
       `1С уникальных Id: ${r.onecUniqueCount ?? data.products ?? '—'}`,
       `Дубли Id в 1С (группы): ${r.onecDuplicateIdGroups ?? '—'}`,
+      `Совпадений: ${r.matchedCount ?? '—'} · цена изменится: ${r.priceChangedCount ?? 0} · остаток изменится: ${r.stockChangedCount ?? 0}`,
       dryRun
         ? `Будет: insert ${r.toInsert ?? 0} · update ${r.toUpdate ?? 0} · deactivate ${r.toDeactivate ?? 0}`
         : `Сделано: insert ${r.inserted ?? 0} · update ${r.updated ?? 0} · deactivate ${r.deactivated ?? 0}`,
       `Остатки: upsert ${r.stocksUpserted ?? 0}, zeroed ${r.stocksZeroed ?? 0} · RPC: ${r.stocksRpc ?? '—'}`,
     ];
     if (r.legacyIdMatches) lines.push(`Legacy id matches: ${r.legacyIdMatches}`);
+    if (r.deactivateBlocked) lines.push('⛔ Массовая деактивация заблокирована — нужна ручная проверка');
     if (r.partial) lines.push('⚠️ Частичный прогон — часть записей уже применена');
     if (r.stocksRpcError) lines.push(`RPC warning: ${r.stocksRpcError}`);
     if (r.queueLogError) lines.push(`Queue log: ${r.queueLogError}`);
@@ -129,13 +139,9 @@ export default function IntegrationPage() {
           Доступ: войдите как CMS-админ (cookie) или передайте{' '}
           <code className="text-xs bg-white/80 px-1 rounded">ONE_C_SECRET</code> /{' '}
           <code className="text-xs bg-white/80 px-1 rounded">CRON_SECRET</code>.
-          Vercel Hobby: встроенный cron раз в сутки (01:00 UTC ≈ 06:00 Алматы).
-          Чаще — внешний cron на{' '}
-          <code className="text-xs bg-white/80 px-1 rounded">
-            GET /api/1c/sync-catalog
-          </code>{' '}
-          с Bearer / <code className="text-xs bg-white/80 px-1 rounded">x-onec-secret</code>,
-          либо Vercel Pro.
+          Vercel Hobby: cron раз в сутки (01:00 UTC ≈ 06:00 Алматы). Запись по cron
+          только при <code className="text-xs bg-white/80 px-1 rounded">ONEC_SYNC_ENABLED=1</code>.
+          До этого — dry-run / ручной запуск из CMS.
         </div>
 
         <div className="bg-white border border-gray-200 rounded-lg p-4 shadow-sm">

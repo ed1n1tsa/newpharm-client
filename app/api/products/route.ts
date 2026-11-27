@@ -1,16 +1,23 @@
 import { NextRequest, NextResponse } from "next/server";
-import { isSupabaseAdminConfigured, supabaseAdmin } from "@/lib/supabase-admin";
+import {
+  getSupabaseAdmin,
+  isSupabaseAdminConfigured,
+} from "@/lib/supabase-admin";
 import { syncCatalogFromOnec } from "@/lib/onec-catalog-sync";
 import { authorizeOnecSync } from "@/lib/onec-sync-auth";
+import { requireCmsAdmin } from "@/lib/cms-auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
 
+function syncEnabled(): boolean {
+  const v = process.env.ONEC_SYNC_ENABLED?.trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes";
+}
+
 /**
- * Legacy admin entrypoint «Обновить из 1С».
- * Delegates to the safe catalog sync (preserves image_url).
- * Prefer /api/1c/sync-catalog going forward.
+ * Legacy admin entrypoint «Обновить из 1С» → safe sync.
  */
 export async function GET(req: NextRequest) {
   if (!isSupabaseAdminConfigured()) {
@@ -32,7 +39,21 @@ export async function GET(req: NextRequest) {
     req.nextUrl.searchParams.get("dry_run") === "1" ||
     req.nextUrl.searchParams.get("dryRun") === "true";
 
-  const result = await syncCatalogFromOnec(supabaseAdmin, {
+  if (!dryRun) {
+    const isCms = await requireCmsAdmin().catch(() => false);
+    if (!isCms && !syncEnabled()) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            "Автосинхронизация выключена (ONEC_SYNC_ENABLED). Используйте dry-run или CMS-админку.",
+        },
+        { status: 403 }
+      );
+    }
+  }
+
+  const result = await syncCatalogFromOnec(getSupabaseAdmin(), {
     dryRun,
     deactivateMissing: true,
     syncWarehouseStocks: true,

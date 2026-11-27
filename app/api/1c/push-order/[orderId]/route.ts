@@ -1,5 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { sbAdmin } from '@/lib/supabase-admin'
+import {
+  getSupabaseAdmin,
+  isSupabaseAdminConfigured,
+} from '@/lib/supabase-admin'
+import { authorizeOnecSync } from '@/lib/onec-sync-auth'
 
 function basicAuth() {
   const token = Buffer.from(
@@ -8,9 +12,27 @@ function basicAuth() {
   return `Basic ${token}`
 }
 
-export async function POST(_req: NextRequest, context: any) {
+export async function POST(req: NextRequest, context: any) {
+  if (!isSupabaseAdminConfigured()) {
+    return NextResponse.json(
+      { ok: false, error: 'Supabase admin не настроен' },
+      { status: 503 }
+    )
+  }
+
+  const auth = await authorizeOnecSync(req)
+  if (!auth.ok) {
+    return NextResponse.json(
+      { ok: false, error: auth.error },
+      { status: auth.status }
+    )
+  }
+
+  // Known schema drift (documented, not fixed here):
+  // orders/create writes order_items.product_id, while this query expects
+  // order_items → product_variants → products. Live push will fail until reconciled.
   const orderId = context?.params?.orderId
-  const sb = sbAdmin // ✅ без скобок
+  const sb = getSupabaseAdmin()
 
   // 📦 Получаем заказ из Supabase
   const { data: order, error } = await sb

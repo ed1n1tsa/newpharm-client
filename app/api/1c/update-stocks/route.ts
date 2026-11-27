@@ -1,16 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
-import { isSupabaseAdminConfigured, supabaseAdmin } from "@/lib/supabase-admin";
+import {
+  getSupabaseAdmin,
+  isSupabaseAdminConfigured,
+} from "@/lib/supabase-admin";
 import { fetchOnecCatalog } from "@/lib/onec-catalog";
 import { authorizeOnecSync } from "@/lib/onec-sync-auth";
+import { requireCmsAdmin } from "@/lib/cms-auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
 
-/**
- * Refresh stocks from 1C via RPC update_stocks_from_1c.
- * Uses ONEC_* env (no hardcoded credentials).
- */
+function syncEnabled(): boolean {
+  const v = process.env.ONEC_SYNC_ENABLED?.trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes";
+}
+
 export async function GET(req: NextRequest) {
   if (!isSupabaseAdminConfigured()) {
     return NextResponse.json(
@@ -27,9 +32,20 @@ export async function GET(req: NextRequest) {
     );
   }
 
+  const isCms = await requireCmsAdmin().catch(() => false);
+  if (!isCms && !syncEnabled()) {
+    return NextResponse.json(
+      {
+        success: false,
+        error: "Автосинхронизация остатков выключена (ONEC_SYNC_ENABLED)",
+      },
+      { status: 403 }
+    );
+  }
+
   try {
     const { rawCount, raw } = await fetchOnecCatalog();
-    const { error } = await supabaseAdmin.rpc("update_stocks_from_1c", {
+    const { error } = await getSupabaseAdmin().rpc("update_stocks_from_1c", {
       json_data: raw,
     });
     if (error) throw error;

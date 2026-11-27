@@ -14,32 +14,38 @@ export default function DoctorDetailsPage({ params }: { params: { id: string } }
   const [selectedDate, setSelectedDate] = useState('')
 
   useEffect(() => {
-    loadDoctor()
-  }, [params.id])
+    let cancelled = false
 
-  async function loadDoctor() {
-    try {
-      setLoading(true)
-      const { data: doctorData } = await supabase
-        .from('doctors')
-        .select('*')
-        .eq('id', params.id)
-        .single()
+    async function loadDoctor() {
+      try {
+        setLoading(true)
+        const { data: doctorData } = await supabase
+          .from('doctors')
+          .select('*')
+          .eq('id', params.id)
+          .single()
 
-      const { data: scheduleData } = await supabase
-        .from('doctor_schedule')
-        .select('work_day, time_slots')
-        .eq('doctor_id', params.id)
-        .order('work_day', { ascending: true })
+        const { data: scheduleData } = await supabase
+          .from('doctor_schedule')
+          .select('work_day, time_slots')
+          .eq('doctor_id', params.id)
+          .order('work_day', { ascending: true })
 
-      setDoctor(doctorData)
-      setSchedule(scheduleData || [])
-    } catch (err) {
-      console.error('Ошибка загрузки врача:', err)
-    } finally {
-      setLoading(false)
+        if (cancelled) return
+        setDoctor(doctorData)
+        setSchedule(scheduleData || [])
+      } catch (err) {
+        console.error('Ошибка загрузки врача:', err)
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
     }
-  }
+
+    loadDoctor()
+    return () => {
+      cancelled = true
+    }
+  }, [params.id])
 
   if (loading)
     return (

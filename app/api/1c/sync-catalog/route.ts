@@ -1,22 +1,30 @@
 import { NextRequest, NextResponse } from "next/server";
-import { isSupabaseAdminConfigured, supabaseAdmin } from "@/lib/supabase-admin";
+import {
+  getSupabaseAdmin,
+  isSupabaseAdminConfigured,
+} from "@/lib/supabase-admin";
 import { syncCatalogFromOnec } from "@/lib/onec-catalog-sync";
 import { authorizeOnecSync } from "@/lib/onec-sync-auth";
+import { requireCmsAdmin } from "@/lib/cms-auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
 
+function syncEnabled(): boolean {
+  const v = process.env.ONEC_SYNC_ENABLED?.trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes";
+}
+
 /**
  * Safe 1C → Supabase catalog sync.
  *
- * GET /api/1c/sync-catalog
  * GET /api/1c/sync-catalog?dry_run=1
  *
- * Auth (any one):
- * - header x-onec-secret / ?secret = ONE_C_SECRET
- * - Authorization: Bearer CRON_SECRET | ONE_C_SECRET
- * - CMS admin cookie
+ * Auth: ONE_C_SECRET / CRON_SECRET / CMS cookie
+ * Write sync (non dry-run):
+ * - CMS admin may run manually
+ * - Cron/secret callers require ONEC_SYNC_ENABLED=1
  */
 export async function GET(req: NextRequest) {
   if (!isSupabaseAdminConfigured()) {
@@ -41,7 +49,21 @@ export async function GET(req: NextRequest) {
   const syncWarehouseStocks = req.nextUrl.searchParams.get("stocks") !== "0";
   const callStocksRpc = req.nextUrl.searchParams.get("rpc") !== "0";
 
-  const result = await syncCatalogFromOnec(supabaseAdmin, {
+  if (!dryRun) {
+    const isCms = await requireCmsAdmin().catch(() => false);
+    if (!isCms && !syncEnabled()) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            "Автосинхронизация выключена. Установите ONEC_SYNC_ENABLED=1 после проверки dry-run, либо запустите из CMS-админки.",
+        },
+        { status: 403 }
+      );
+    }
+  }
+
+  const result = await syncCatalogFromOnec(getSupabaseAdmin(), {
     dryRun,
     deactivateMissing,
     syncWarehouseStocks,

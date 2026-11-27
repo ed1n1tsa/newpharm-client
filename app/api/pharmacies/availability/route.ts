@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { supabaseAdmin } from "@/lib/supabase-admin";
+import {
+  getSupabaseAdmin,
+  isSupabaseAdminConfigured,
+} from "@/lib/supabase-admin";
 import {
   CartLine,
   WarehouseInfo,
@@ -12,6 +15,13 @@ export const runtime = "nodejs";
 
 export async function POST(req: NextRequest) {
   try {
+    if (!isSupabaseAdminConfigured()) {
+      return NextResponse.json(
+        { ok: false, error: "Supabase не настроен" },
+        { status: 503 }
+      );
+    }
+
     const body = await req.json();
     const cart: CartLine[] = Array.isArray(body.items)
       ? body.items.map((i: any) => ({
@@ -25,6 +35,7 @@ export async function POST(req: NextRequest) {
     }
 
     const productIds = [...new Set(cart.map((c) => c.productId))];
+    const supabaseAdmin = getSupabaseAdmin();
 
     const { data: warehouses, error: whErr } = await supabaseAdmin
       .from("warehouses")
