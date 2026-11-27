@@ -13,18 +13,18 @@ function basicAuth() {
 }
 
 export async function POST(req: NextRequest, context: any) {
-  if (!isSupabaseAdminConfigured()) {
-    return NextResponse.json(
-      { ok: false, error: 'Supabase admin не настроен' },
-      { status: 503 }
-    )
-  }
-
   const auth = await authorizeOnecSync(req)
   if (!auth.ok) {
     return NextResponse.json(
       { ok: false, error: auth.error },
       { status: auth.status }
+    )
+  }
+
+  if (!isSupabaseAdminConfigured()) {
+    return NextResponse.json(
+      { ok: false, error: 'Supabase admin не настроен' },
+      { status: 503 }
     )
   }
 
