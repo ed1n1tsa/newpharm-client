@@ -13,12 +13,18 @@ DECLARE
   r jsonb;
   plan jsonb;
 BEGIN
+  DELETE FROM public.onec_sync_lock WHERE id = 'catalog';
+  IF (public.acquire_onec_sync_lock('pg-int-empty', 60)->>'ok') IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION 'FAIL: could not acquire lease for empty plan';
+  END IF;
+
   plan := jsonb_build_object(
     'plan_id', gen_random_uuid()::text,
     'feed_fingerprint', 'test-fp',
     'expected_unique', -1,
     'strict_freshness', false,
     'conflict_count', 0,
+    'lock_owner', 'pg-int-empty',
     'inserts', '[]'::jsonb,
     'price_updates', '[]'::jsonb,
     'stock_header_updates', '[]'::jsonb,
@@ -52,6 +58,7 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'FAIL: conflict plan wrote a product';
   END IF;
+  PERFORM public.release_onec_sync_lock('pg-int-empty');
   RAISE NOTICE 'PASS: conflicts fail closed without writes';
 END $$;
 
@@ -166,12 +173,39 @@ BEGIN
   RAISE NOTICE 'PASS: mass deactivate, stock zero, and conflicted insert refused';
 END $$;
 
--- A plan whose lock owner does not hold a live lease writes nothing.
+-- A plan without lock_owner, or whose owner does not hold a live lease, writes nothing.
 DO $$
 DECLARE
   r jsonb;
 BEGIN
   DELETE FROM public.onec_sync_lock WHERE id = 'catalog';
+  r := public.apply_onec_catalog_plan(jsonb_build_object(
+    'plan_id', 'missing-lock',
+    'feed_fingerprint', 'missing-lock',
+    'expected_unique', -1,
+    'strict_freshness', false,
+    'conflict_count', 0,
+    'inserts', jsonb_build_array(jsonb_build_object(
+      'external_id_1c', 'LOCAL-MISSING-LOCK',
+      'name', 'missing',
+      'price', 1,
+      'stock', 1
+    )),
+    'price_updates', '[]'::jsonb,
+    'stock_header_updates', '[]'::jsonb,
+    'stock_upserts', '[]'::jsonb,
+    'stock_zeros', '[]'::jsonb,
+    'deactivates', '[]'::jsonb
+  ));
+  IF (r->>'error') IS DISTINCT FROM 'stale_lock' THEN
+    RAISE EXCEPTION 'FAIL: empty lock_owner got %', r;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.products WHERE external_id_1c = 'LOCAL-MISSING-LOCK'
+  ) THEN
+    RAISE EXCEPTION 'FAIL: empty lock_owner inserted a product';
+  END IF;
+
   r := public.apply_onec_catalog_plan(jsonb_build_object(
     'plan_id', 'stale-lock',
     'feed_fingerprint', 'stale-lock',
@@ -207,12 +241,17 @@ DO $$
 DECLARE
   plan jsonb;
 BEGIN
+  DELETE FROM public.onec_sync_lock WHERE id = 'catalog';
+  IF (public.acquire_onec_sync_lock('pg-int-rollback', 60)->>'ok') IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION 'FAIL: could not acquire lease for rollback plan';
+  END IF;
   plan := jsonb_build_object(
     'plan_id', 'rollback-plan',
     'feed_fingerprint', 'rollback-fp',
     'expected_unique', -1,
     'strict_freshness', false,
     'conflict_count', 0,
+    'lock_owner', 'pg-int-rollback',
     'inserts', jsonb_build_array(jsonb_build_object(
       'external_id_1c', 'LOCAL-ROLLBACK-SKU',
       'name', 'rollback sku',
@@ -246,6 +285,7 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'FAIL: rollback left LOCAL-ROLLBACK-SKU';
   END IF;
+  PERFORM public.release_onec_sync_lock('pg-int-rollback');
   RAISE NOTICE 'PASS: apply rolls back partial insert';
 END $$;
 
@@ -256,12 +296,17 @@ DECLARE
   plan jsonb;
   n integer;
 BEGIN
+  DELETE FROM public.onec_sync_lock WHERE id = 'catalog';
+  IF (public.acquire_onec_sync_lock('pg-int-atomic', 60)->>'ok') IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION 'FAIL: could not acquire lease for atomic plan';
+  END IF;
   plan := jsonb_build_object(
     'plan_id', 'atomic-plan',
     'feed_fingerprint', 'atomic-fp',
     'expected_unique', -1,
     'strict_freshness', false,
     'conflict_count', 0,
+    'lock_owner', 'pg-int-atomic',
     'inserts', jsonb_build_array(
       jsonb_build_object('external_id_1c', 'LOCAL-ATOMIC-1', 'name', 'atomic 1', 'price', 11, 'stock', 2),
       jsonb_build_object('external_id_1c', 'LOCAL-ATOMIC-2', 'name', 'atomic 2', 'price', 12, 'stock', 3)
@@ -283,6 +328,7 @@ BEGIN
     RAISE EXCEPTION 'FAIL: expected 2 inactive inserts, got %', n;
   END IF;
   DELETE FROM public.products WHERE external_id_1c IN ('LOCAL-ATOMIC-1', 'LOCAL-ATOMIC-2');
+  PERFORM public.release_onec_sync_lock('pg-int-atomic');
   RAISE NOTICE 'PASS: atomic insert of inactive products';
 END $$;
 

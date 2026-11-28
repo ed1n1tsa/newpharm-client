@@ -10,7 +10,7 @@ Versioned SQL for local review. **Do not apply to Production from the Cloud Agen
 4. `20261128_05_rls_grants_storage.sql` — RLS/grants/Storage + revoke dangerous RPCs. Storage policies run only when the session owns `storage.objects` or can `SET ROLE` to that owner (hosted SQL editor superuser). Otherwise the migration raises while the old anon write policies still exist.
 5. `20261128_06_checkout_order.sql` — atomic order + items, server price, checkout idempotency key. Checkout does not copy `cart_items.price`.
 6. `20261128_07_partial_catalog_conflicts.sql` — catalog plan applies the non-conflicting rows. A price conflict does not abort the plan. Mass deactivation and stock zeroing are refused before any write. `conflict_count > 0` and a conflicted insert are still refused.
-7. `20261128_08_sync_lease_and_journal.sql` — lease lock for the whole sync, including the 1C GET, and the run journal. A plan whose `lock_owner` no longer holds the lease is refused.
+7. `20261128_08_sync_lease_and_journal.sql` — lease lock for the whole sync, including the 1C GET, and the run journal. A live `lock_owner` lease is mandatory; the lease row is locked `FOR UPDATE` for the apply transaction.
 
 **Removed:** `20261128_01_warehouses_external_id.sql` (duplicate `external_id_1c` column — incompatible with Production).
 

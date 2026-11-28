@@ -74,6 +74,7 @@ DECLARE
   v_order uuid := gen_random_uuid();
   seen integer;
   updated_rows integer;
+  ok boolean;
 BEGIN
   INSERT INTO public.products (id, name, price, is_active)
   VALUES (active_id, 'RLS active local', 100, true);
@@ -107,6 +108,35 @@ BEGIN
   EXCEPTION WHEN insufficient_privilege THEN
     NULL;
   END;
+
+  SELECT has_function_privilege('anon', 'public.is_staff_admin()', 'EXECUTE') INTO ok;
+  IF COALESCE(ok, false) THEN
+    RAISE EXCEPTION 'FAIL: anon can EXECUTE is_staff_admin';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname = 'public' AND tablename = 'warehouses'
+      AND policyname = 'warehouses_public_read'
+  ) THEN
+    RAISE EXCEPTION 'FAIL: warehouses_public_read still present';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname = 'public' AND tablename = 'warehouses'
+      AND policyname = 'warehouses_anon_read_active'
+      AND roles::text LIKE '%anon%'
+      AND qual NOT LIKE '%is_staff_admin%'
+  ) THEN
+    RAISE EXCEPTION 'FAIL: warehouses_anon_read_active missing or still calls is_staff_admin';
+  END IF;
+
+  BEGIN
+    SELECT count(*) INTO seen FROM public.warehouses WHERE COALESCE(is_active, true) = true;
+  EXCEPTION WHEN insufficient_privilege OR OTHERS THEN
+    RAISE EXCEPTION 'FAIL: anon cannot read active warehouses: %', SQLERRM;
+  END;
+
   PERFORM set_config('role', 'postgres', true);
   RAISE NOTICE 'PASS: anon read-active / no write / no integration queue';
 

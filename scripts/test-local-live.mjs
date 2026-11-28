@@ -86,6 +86,7 @@ const emptyPlan =
     expected_unique: -1,
     strict_freshness: false,
     conflict_count: 0,
+    lock_owner: "local-live-lock",
     inserts: [],
     price_updates: [],
     stock_header_updates: [],
@@ -96,6 +97,7 @@ const emptyPlan =
   "$json$::jsonb";
 
 async function testAdvisoryLock() {
+  await psql(`SELECT public.acquire_onec_sync_lock('local-live-lock', 120);`);
   const hold = psql(
     `BEGIN; SELECT public.apply_onec_catalog_plan(${emptyPlan}); SELECT pg_sleep(3); COMMIT;`
   );
@@ -107,6 +109,7 @@ async function testAdvisoryLock() {
     throw new Error("expected lock_busy, got " + busy);
   }
   await hold;
+  await psql(`SELECT public.release_onec_sync_lock('local-live-lock');`);
   pass("concurrent catalog sync returns lock_busy");
 }
 

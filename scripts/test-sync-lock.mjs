@@ -68,6 +68,32 @@ assert(taken.includes('"ok": true') || taken.includes('"ok":true'), "expired lea
 const abandoned = psql("SELECT status, coalesce(error,'') FROM public.onec_sync_runs WHERE owner = 'owner-old' ORDER BY started_at DESC LIMIT 1");
 assert(abandoned.startsWith("error|lock_expired"), "crashed run is closed when the lease is gone: " + abandoned);
 
+const missing = psql(`
+  SELECT public.apply_onec_catalog_plan(jsonb_build_object(
+    'plan_id', 'missing-lock-js',
+    'feed_fingerprint', 'missing-lock-js',
+    'expected_unique', -1,
+    'strict_freshness', false,
+    'conflict_count', 0,
+    'inserts', jsonb_build_array(jsonb_build_object(
+      'external_id_1c', 'LOCAL-MISSING-LOCK',
+      'name', 'missing',
+      'price', 1,
+      'stock', 1
+    )),
+    'price_updates', '[]'::jsonb,
+    'stock_header_updates', '[]'::jsonb,
+    'stock_upserts', '[]'::jsonb,
+    'stock_zeros', '[]'::jsonb,
+    'deactivates', '[]'::jsonb
+  ))::text
+`);
+assert(missing.includes("stale_lock"), "empty lock_owner cannot apply a plan");
+assert(
+  psql("SELECT count(*) FROM public.products WHERE external_id_1c = 'LOCAL-MISSING-LOCK'") === "0",
+  "empty lock_owner inserted nothing"
+);
+
 const stale = psql(`
   SELECT public.apply_onec_catalog_plan(jsonb_build_object(
     'plan_id', 'stale-lock-js',
@@ -97,9 +123,31 @@ assert(
 psql("SELECT public.release_onec_sync_lock('owner-old')");
 const still = psql("SELECT owner FROM public.onec_sync_lock WHERE id = 'catalog'");
 assert(still === "owner-new", "release by the old owner does not drop the new lease");
+
+{
+  const hold = psqlAsync(`
+    BEGIN;
+    SELECT 1 FROM public.onec_sync_lock
+     WHERE id = 'catalog' AND owner = 'owner-new' AND expires_at > now()
+     FOR UPDATE;
+    SELECT pg_sleep(2);
+    COMMIT;
+  `);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const started = Date.now();
+  const steal = await psqlAsync("SELECT public.acquire_onec_sync_lock('owner-steal', 60)::text");
+  const waited = Date.now() - started;
+  await hold;
+  assert(waited >= 1500, "lease steal waits while apply holds FOR UPDATE (" + waited + "ms)");
+  assert(
+    steal.includes("lock_busy"),
+    "live lease is not stolen after waiting out FOR UPDATE"
+  );
+}
+
 psql("SELECT public.release_onec_sync_lock('owner-new')");
 assert(psql("SELECT count(*) FROM public.onec_sync_lock WHERE id = 'catalog'") === "0", "current owner release clears the lease");
-psql("DELETE FROM public.onec_sync_runs WHERE owner IN ('owner-old', 'owner-new', 'lock-a', 'lock-b')");
+psql("DELETE FROM public.onec_sync_runs WHERE owner IN ('owner-old', 'owner-new', 'lock-a', 'lock-b', 'owner-steal')");
 
 process.env.ONEC_MOCK = "0";
 process.env.ONEC_CATALOG_FILE = "";

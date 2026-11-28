@@ -22,6 +22,7 @@ AS $$
 $$;
 
 REVOKE ALL ON FUNCTION public.is_staff_admin() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.is_staff_admin() FROM anon;
 GRANT EXECUTE ON FUNCTION public.is_staff_admin() TO authenticated, service_role;
 
 -- Enable RLS (IF EXISTS via DO)
@@ -78,8 +79,13 @@ CREATE POLICY products_staff_write ON public.products
   WITH CHECK (public.is_staff_admin());
 
 -- warehouses / stocks / categories
-CREATE POLICY warehouses_public_read ON public.warehouses
-  FOR SELECT TO anon, authenticated
+-- anon has no EXECUTE on is_staff_admin(); keep staff-only branches on authenticated.
+CREATE POLICY warehouses_anon_read_active ON public.warehouses
+  FOR SELECT TO anon
+  USING (COALESCE(is_active, true) = true);
+
+CREATE POLICY warehouses_auth_read ON public.warehouses
+  FOR SELECT TO authenticated
   USING (COALESCE(is_active, true) = true OR public.is_staff_admin());
 
 CREATE POLICY warehouses_staff_write ON public.warehouses
@@ -87,6 +93,7 @@ CREATE POLICY warehouses_staff_write ON public.warehouses
   USING (public.is_staff_admin())
   WITH CHECK (public.is_staff_admin());
 
+-- No is_staff_admin() here: safe for anon + authenticated together.
 CREATE POLICY product_stocks_public_read ON public.product_stocks
   FOR SELECT TO anon, authenticated
   USING (true);

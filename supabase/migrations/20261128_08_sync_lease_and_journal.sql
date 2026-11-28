@@ -221,6 +221,7 @@ DECLARE
   conflict_count integer := 0;
   ext_id text;
   lock_owner text;
+  lease_owner text;
 BEGIN
   IF p_plan IS NULL OR jsonb_typeof(p_plan) <> 'object' THEN
     RETURN jsonb_build_object('ok', false, 'error', 'invalid_plan');
@@ -284,13 +285,20 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'conflicted_insert');
   END IF;
 
-  IF lock_owner <> '' AND NOT EXISTS (
-    SELECT 1
-    FROM public.onec_sync_lock
-    WHERE id = 'catalog'
-      AND owner = lock_owner
-      AND expires_at > now()
-  ) THEN
+  -- Live lease is mandatory. FOR UPDATE keeps the row until this transaction
+  -- ends so another instance cannot steal the lease mid-apply.
+  IF lock_owner = '' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'stale_lock');
+  END IF;
+
+  SELECT owner INTO lease_owner
+  FROM public.onec_sync_lock
+  WHERE id = 'catalog'
+    AND owner = lock_owner
+    AND expires_at > now()
+  FOR UPDATE;
+
+  IF lease_owner IS NULL THEN
     RETURN jsonb_build_object('ok', false, 'error', 'stale_lock');
   END IF;
 
