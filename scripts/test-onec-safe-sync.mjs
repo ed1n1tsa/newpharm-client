@@ -13,7 +13,12 @@ import {
   headerStockAfterPlan,
   syncResultToCsv,
 } from "../lib/onec-catalog-sync.ts";
-import { assertOnecWriteAllowed, isOnecWriteSyncEnabled } from "../lib/onec-sync-gate.ts";
+import {
+  assertOnecWriteAllowed,
+  isAutoDryRunEnabled,
+  isAutoWriteEnabled,
+  isOnecWriteSyncEnabled,
+} from "../lib/onec-sync-gate.ts";
 import { mapOrderItemsToOnec, buildCreateDocPayload } from "../lib/push-order.ts";
 import {
   generateOtpCode,
@@ -184,6 +189,19 @@ assert(parseStockQty(-1) === null, "reject negative stock");
   assert(assertOnecWriteAllowed().ok === false, "write blocked");
   process.env.ONEC_SYNC_ENABLED = "1";
   assert(assertOnecWriteAllowed().ok === true, "write allowed when enabled");
+  delete process.env.ONEC_AUTO_DRY_RUN;
+  delete process.env.ONEC_AUTO_WRITE;
+  assert(isAutoDryRunEnabled() === false, "auto dry-run off by default");
+  assert(isAutoWriteEnabled() === false, "auto write off without its own flag");
+  process.env.ONEC_AUTO_WRITE = "1";
+  assert(isAutoWriteEnabled() === true, "auto write needs both flags");
+  process.env.ONEC_SYNC_ENABLED = "0";
+  assert(isAutoWriteEnabled() === false, "auto write stays off when sync is off");
+  process.env.ONEC_AUTO_DRY_RUN = "1";
+  assert(isAutoDryRunEnabled() === true, "auto dry-run is separate from write");
+  assert(isAutoWriteEnabled() === false, "dry-run flag does not enable auto write");
+  delete process.env.ONEC_AUTO_DRY_RUN;
+  delete process.env.ONEC_AUTO_WRITE;
   if (prev == null) delete process.env.ONEC_SYNC_ENABLED;
   else process.env.ONEC_SYNC_ENABLED = prev;
 }

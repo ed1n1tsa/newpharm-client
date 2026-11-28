@@ -117,6 +117,15 @@ function client() {
       return b;
     },
     async rpc(name, args) {
+      if (name === "acquire_onec_sync_lock" || name === "renew_onec_sync_lock") {
+        return { data: { ok: true }, error: null };
+      }
+      if (name === "release_onec_sync_lock" || name === "finish_onec_sync_run" || name === "record_skipped_onec_sync_run") {
+        return { data: { ok: true }, error: null };
+      }
+      if (name === "begin_onec_sync_run") {
+        return { data: "00000000-0000-4000-8000-000000000001", error: null };
+      }
       if (name !== "apply_onec_catalog_plan") {
         return { data: null, error: { message: "unexpected rpc " + name } };
       }

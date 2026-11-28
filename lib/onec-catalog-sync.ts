@@ -13,6 +13,14 @@ import {
   completenessRatioThreshold,
   expectedMinUniqueCatalog,
 } from "@/lib/onec-sync-gate";
+import {
+  acquireSyncLock,
+  beginSyncRun,
+  finishSyncRun,
+  recordSkippedSyncRun,
+  releaseSyncLock,
+  renewSyncLock,
+} from "@/lib/onec-sync-lock";
 
 const PLACEHOLDER_IMAGE = "/images/product.png";
 
@@ -25,8 +33,10 @@ export type SyncCatalogOptions = {
   callStocksRpc?: boolean;
   /** Default false — only zero missing cells when feed is complete AND flag set. */
   allowStockZero?: boolean;
-  /** When false (default), skip all DB writes including queue/logs. */
+  /** When false (default), skip catalog writes. The run journal is still recorded. */
   allowSideEffects?: boolean;
+  /** Set by the distributed lock wrapper. Not a caller option. */
+  lockOwner?: string;
 };
 
 export type PriceConflictRow = {
@@ -159,7 +169,7 @@ type StockRow = {
   quantity: number | null;
 };
 
-/** Process-local mutex only — real cross-instance lock is pg_try_advisory_xact_lock inside apply_onec_catalog_plan. */
+/** Process-local mutex. The cross-instance lease is acquire_onec_sync_lock. */
 let syncLock: Promise<void> | null = null;
 
 async function withSyncLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -400,7 +410,46 @@ export async function syncCatalogFromOnec(
   sb: SupabaseClient,
   options: SyncCatalogOptions = {}
 ): Promise<SyncCatalogResult> {
-  return withSyncLock(() => syncCatalogFromOnecUnlocked(sb, options));
+  return withSyncLock(() => runWithDistributedLock(sb, options));
+}
+
+async function runWithDistributedLock(
+  sb: SupabaseClient,
+  options: SyncCatalogOptions
+): Promise<SyncCatalogResult> {
+  const owner = randomUUID();
+  const dryRun = Boolean(options.dryRun);
+  const mode = dryRun ? "dry_run" : "write";
+  let held = false;
+  let runId: string | null = null;
+  let result = emptyResult(dryRun);
+  try {
+    const acquired = await acquireSyncLock(sb, owner);
+    if (acquired.ok !== true) {
+      result.ok = false;
+      result.error = "lock_busy";
+      result.blockReasons.push(
+        "Другой экземпляр уже выполняет синхронизацию"
+      );
+      await recordSkippedSyncRun(sb, owner, mode);
+      return result;
+    }
+    held = true;
+    runId = await beginSyncRun(sb, owner, mode);
+    result = await syncCatalogFromOnecUnlocked(sb, {
+      ...options,
+      lockOwner: owner,
+    });
+    return result;
+  } catch (err: any) {
+    result.ok = false;
+    result.error = err?.message || String(err);
+    result.partial = false;
+    return result;
+  } finally {
+    if (runId) await finishSyncRun(sb, runId, result);
+    if (held) await releaseSyncLock(sb, owner);
+  }
 }
 
 async function syncCatalogFromOnecUnlocked(
@@ -903,9 +952,22 @@ async function syncCatalogFromOnecUnlocked(
       stock_upserts: stockUpserts,
       stock_zeros: [] as never[],
       deactivates: [] as never[],
+      lock_owner: options.lockOwner || "",
     };
     if (plan.stock_zeros.length > 0 || plan.deactivates.length > 0) {
       throw new Error("mass change leaked into the catalog plan");
+    }
+
+    if (options.lockOwner) {
+      const stillHeld = await renewSyncLock(sb, options.lockOwner);
+      if (!stillHeld) {
+        result.ok = false;
+        result.error = "stale_lock";
+        result.blockReasons.push(
+          "Блокировка истекла до записи, устаревший план не применён"
+        );
+        return result;
+      }
     }
 
     const { data: applyResult, error: applyErr } = await sb.rpc(
@@ -921,6 +983,11 @@ async function syncCatalogFromOnecUnlocked(
       if (result.error === "lock_busy") {
         result.blockReasons.push(
           "Другой sync удерживает advisory xact lock — запись отменена (fail closed)"
+        );
+      }
+      if (result.error === "stale_lock") {
+        result.blockReasons.push(
+          "Блокировка истекла до записи, устаревший план не применён"
         );
       }
       result.stocksRpc = "blocked";

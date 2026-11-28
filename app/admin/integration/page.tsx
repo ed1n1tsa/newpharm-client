@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 type SyncResult = {
   ok?: boolean
@@ -55,10 +55,57 @@ type SyncResult = {
   error?: string
 }
 
+type SyncStatus = {
+  running?: {
+    mode?: string
+    started_at?: string
+  } | null
+  lastSuccess?: {
+    finished_at?: string
+    duration_ms?: number
+    product_count?: number
+    update_count?: number
+    conflict_count?: number
+  } | null
+  lastError?: {
+    finished_at?: string
+    status?: string
+    error?: string
+  } | null
+}
+
+function formatWhen(value?: string) {
+  if (!value) return '—'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return date.toLocaleString('ru-RU')
+}
+
 export default function IntegrationPage() {
   const [loading, setLoading] = useState(false)
   const [logs, setLogs] = useState<string[]>([])
   const [lastResult, setLastResult] = useState<SyncResult | null>(null)
+  const [status, setStatus] = useState<SyncStatus | null>(null)
+  const [statusError, setStatusError] = useState<string | null>(null)
+
+  async function loadStatus() {
+    try {
+      const res = await fetch('/api/1c/sync-status', { cache: 'no-store' })
+      const data = await res.json()
+      if (!res.ok || data.ok === false) {
+        setStatusError(data.error || 'Журнал недоступен')
+        return
+      }
+      setStatusError(null)
+      setStatus(data)
+    } catch (err: any) {
+      setStatusError(err.message || 'Журнал недоступен')
+    }
+  }
+
+  useEffect(() => {
+    loadStatus()
+  }, [])
 
   function pushLog(line: string) {
     setLogs((prev) => [...prev, line])
@@ -124,6 +171,7 @@ export default function IntegrationPage() {
         pushLog(`❌ ${data.error || 'Ошибка'}`)
         for (const b of data.blockReasons || []) pushLog(`⛔ ${b}`)
       }
+      await loadStatus()
     } catch (err: any) {
       pushLog(`⚠️ ${err.message}`)
     } finally {
@@ -170,6 +218,42 @@ export default function IntegrationPage() {
       </p>
 
       <div className="flex flex-col gap-4">
+        <div className="grid gap-3 sm:grid-cols-3 max-w-3xl">
+          <div className="rounded-lg border border-gray-200 bg-white p-3">
+            <div className="text-xs text-gray-500">Последняя успешная</div>
+            <div className="mt-1 text-sm font-medium">
+              {formatWhen(status?.lastSuccess?.finished_at)}
+            </div>
+            <div className="mt-1 text-xs text-gray-600">
+              {status?.lastSuccess
+                ? `${Math.round((status.lastSuccess.duration_ms || 0) / 1000)} с · товаров ${status.lastSuccess.product_count ?? 0} · обновлений ${status.lastSuccess.update_count ?? 0} · конфликтов ${status.lastSuccess.conflict_count ?? 0}`
+                : 'Ещё не было'}
+            </div>
+          </div>
+          <div className="rounded-lg border border-gray-200 bg-white p-3">
+            <div className="text-xs text-gray-500">Текущий запуск</div>
+            <div className="mt-1 text-sm font-medium">
+              {status?.running
+                ? `Идёт ${status.running.mode === 'write' ? 'запись' : 'dry-run'}`
+                : 'Нет'}
+            </div>
+            <div className="mt-1 text-xs text-gray-600">
+              {status?.running ? formatWhen(status.running.started_at) : 'Свободно'}
+            </div>
+          </div>
+          <div className="rounded-lg border border-gray-200 bg-white p-3">
+            <div className="text-xs text-gray-500">Последняя ошибка</div>
+            <div className="mt-1 text-sm font-medium">
+              {status?.lastError?.error || 'Нет'}
+            </div>
+            <div className="mt-1 text-xs text-gray-600">
+              {formatWhen(status?.lastError?.finished_at)}
+            </div>
+          </div>
+        </div>
+        {statusError ? (
+          <p className="text-sm text-red-700">{statusError}</p>
+        ) : null}
         <div className="flex flex-wrap gap-3">
           <button
             onClick={() => runSync(true)}

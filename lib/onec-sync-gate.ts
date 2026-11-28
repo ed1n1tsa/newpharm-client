@@ -4,9 +4,23 @@
  * Dry-run never requires this flag.
  */
 
-export function isOnecWriteSyncEnabled(): boolean {
-  const v = process.env.ONEC_SYNC_ENABLED?.trim().toLowerCase();
+function envOn(name: string): boolean {
+  const v = process.env[name]?.trim().toLowerCase();
   return v === "1" || v === "true" || v === "yes";
+}
+
+export function isOnecWriteSyncEnabled(): boolean {
+  return envOn("ONEC_SYNC_ENABLED");
+}
+
+/** Scheduled read. Does not permit catalog writes. */
+export function isAutoDryRunEnabled(): boolean {
+  return envOn("ONEC_AUTO_DRY_RUN");
+}
+
+/** Scheduled write. Both flags are required; dry-run permission is not enough. */
+export function isAutoWriteEnabled(): boolean {
+  return isOnecWriteSyncEnabled() && envOn("ONEC_AUTO_WRITE");
 }
 
 export function assertOnecWriteAllowed():

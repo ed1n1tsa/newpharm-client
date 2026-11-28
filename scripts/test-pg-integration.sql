@@ -166,6 +166,42 @@ BEGIN
   RAISE NOTICE 'PASS: mass deactivate, stock zero, and conflicted insert refused';
 END $$;
 
+-- A plan whose lock owner does not hold a live lease writes nothing.
+DO $$
+DECLARE
+  r jsonb;
+BEGIN
+  DELETE FROM public.onec_sync_lock WHERE id = 'catalog';
+  r := public.apply_onec_catalog_plan(jsonb_build_object(
+    'plan_id', 'stale-lock',
+    'feed_fingerprint', 'stale-lock',
+    'expected_unique', -1,
+    'strict_freshness', false,
+    'conflict_count', 0,
+    'lock_owner', 'expired-owner',
+    'inserts', jsonb_build_array(jsonb_build_object(
+      'external_id_1c', 'LOCAL-STALE-LOCK',
+      'name', 'stale',
+      'price', 1,
+      'stock', 1
+    )),
+    'price_updates', '[]'::jsonb,
+    'stock_header_updates', '[]'::jsonb,
+    'stock_upserts', '[]'::jsonb,
+    'stock_zeros', '[]'::jsonb,
+    'deactivates', '[]'::jsonb
+  ));
+  IF (r->>'error') IS DISTINCT FROM 'stale_lock' THEN
+    RAISE EXCEPTION 'FAIL: stale lock got %', r;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.products WHERE external_id_1c = 'LOCAL-STALE-LOCK'
+  ) THEN
+    RAISE EXCEPTION 'FAIL: stale plan inserted a product';
+  END IF;
+  RAISE NOTICE 'PASS: stale lock does not apply the plan';
+END $$;
+
 -- Rollback: invalid uuid after a valid insert aborts the whole function transaction.
 DO $$
 DECLARE

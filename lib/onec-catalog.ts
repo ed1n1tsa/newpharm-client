@@ -318,22 +318,26 @@ const DEFAULT_TIMEOUT_MS = 120_000;
 function httpsGetJson(
   url: string,
   headers: Record<string, string>,
-  opts: { timeoutMs: number; rejectUnauthorized: boolean }
+  timeoutMs: number
 ): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
     import("node:https")
       .then((https) => {
         const u = new URL(url);
+        if (u.protocol !== "https:") {
+          reject(new Error("Запрос к 1С разрешён только по HTTPS"));
+          return;
+        }
         const req = https.request(
           {
-            protocol: u.protocol,
+            protocol: "https:",
             hostname: u.hostname,
             port: u.port || 443,
             path: `${u.pathname}${u.search}`,
             method: "GET",
             headers,
-            rejectUnauthorized: opts.rejectUnauthorized,
-            timeout: opts.timeoutMs,
+            rejectUnauthorized: true,
+            timeout: timeoutMs,
           },
           (res) => {
             const chunks: Buffer[] = [];
@@ -350,7 +354,7 @@ function httpsGetJson(
         );
         req.on("timeout", () => {
           req.destroy();
-          reject(new Error(`Таймаут запроса к 1С (${opts.timeoutMs} мс)`));
+          reject(new Error(`Таймаут запроса к 1С (${timeoutMs} мс)`));
         });
         req.on("error", reject);
         req.end();
@@ -445,30 +449,9 @@ export async function fetchOnecCatalog(opts?: {
   const url = `${baseUrl}/counterparties/counterparties_list`;
   const headers = { Authorization: basicAuthHeader(user, pass) };
 
-  let status = 0;
-  let body = "";
-
-  try {
-    const res = await httpsGetJson(url, headers, {
-      timeoutMs,
-      rejectUnauthorized: true,
-    });
-    status = res.status;
-    body = res.body;
-  } catch (err: any) {
-    const msg = String(err?.message || err);
-    const certIssue =
-      /certificate|CERT_|UNABLE_TO_VERIFY|self.signed|unable to verify/i.test(
-        msg
-      );
-    if (!certIssue) throw err;
-    const res = await httpsGetJson(url, headers, {
-      timeoutMs,
-      rejectUnauthorized: false,
-    });
-    status = res.status;
-    body = res.body;
-  }
+  const res = await httpsGetJson(url, headers, timeoutMs);
+  const status = res.status;
+  const body = res.body;
 
   if (status < 200 || status >= 300) {
     throw new Error(`Ошибка 1С (${status}): ${body.slice(0, 500)}`);
