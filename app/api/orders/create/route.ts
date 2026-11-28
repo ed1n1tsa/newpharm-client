@@ -69,8 +69,13 @@ export async function POST(req: NextRequest) {
       null;
     const deliveryAddress = String(body.delivery_address || "").trim();
     let warehouseId = body.warehouse_id ? String(body.warehouse_id) : null;
-    const deliveryCost =
-      deliveryType === "delivery" ? Number(body.delivery_cost ?? 1000) || 1000 : 0;
+    const idempotencyKey = String(body.idempotency_key || "").trim();
+    if (!/^[A-Za-z0-9_-]{8,80}$/.test(idempotencyKey)) {
+      return NextResponse.json(
+        { ok: false, error: "Нужен ключ идемпотентности заказа" },
+        { status: 400 }
+      );
+    }
 
     if (!customerPhone) {
       return NextResponse.json(
@@ -109,10 +114,17 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const cartLines: CartLine[] = items.map((i) => ({
-      productId: i.productId,
-      qty: Math.max(1, Number(i.qty) || 1),
-    }));
+    const cartLines: CartLine[] = [];
+    for (const item of items) {
+      const qty = Number(item.qty);
+      if (!Number.isInteger(qty) || qty < 1 || qty > 999) {
+        return NextResponse.json(
+          { ok: false, error: "Некорректное количество" },
+          { status: 400 }
+        );
+      }
+      cartLines.push({ productId: item.productId, qty });
+    }
 
     const { data: warehouses } = await supabaseAdmin
       .from("warehouses")
@@ -173,20 +185,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const lines = items.map((i) => {
-      const p = productMap.get(i.productId)!;
-      const qty = Math.max(1, Number(i.qty) || 1);
-      const price = Number(p.price) || 0;
-      return {
-        product_id: p.id,
-        quantity: qty,
-        price,
-        total: price * qty,
-      };
-    });
-
-    const goodsTotal = lines.reduce((s, l) => s + l.total, 0);
-    const total = goodsTotal + deliveryCost;
+    // Client item.price is ignored. create_checkout_order prices from products.
 
     // Ensure / refresh profile phone
     // Do not overwrite elevated roles via order create
@@ -221,7 +220,7 @@ export async function POST(req: NextRequest) {
       .from("carts")
       .select("id")
       .eq("user_id", user.id)
-      .order("updated_at", { ascending: false })
+      .order("created_at", { ascending: false })
       .limit(1)
       .maybeSingle();
 
@@ -234,71 +233,40 @@ export async function POST(req: NextRequest) {
       if (!count) cartId = null;
     }
 
-    const { data: order, error: orderErr } = await supabaseAdmin
-      .from("orders")
-      .insert({
-        user_id: user.id,
-        cart_id: cartId,
-        phone: customerPhone,
-        customer_phone: customerPhone,
-        customer_name: customerName || null,
-        warehouse_id: warehouseId,
-        delivery_type: deliveryType,
-        delivery_address:
-          deliveryType === "delivery" ? deliveryAddress : null,
-        delivery_cost: deliveryCost,
-        total,
-        currency: "KZT",
-        payment_status: "unpaid",
-        status: "new",
-        one_c_status: "pending",
-        address_json:
-          deliveryType === "delivery"
-            ? { addressLine: deliveryAddress }
-            : { pickup: true, warehouse_id: warehouseId },
-      })
-      .select(
-        "id, status, payment_status, total, warehouse_id, delivery_type, cart_id, one_c_status"
-      )
-      .single();
-
-    if (orderErr || !order) throw orderErr || new Error("order insert failed");
-
-    // When cart_id is set, DB trigger copy_cart_to_order_items copies lines and clears cart.
-    // Manual insert only when there is no cart (avoids double order_items).
-    if (!cartId) {
-      const { error: itemsErr } = await supabaseAdmin.from("order_items").insert(
-        lines.map((l) => ({
-          order_id: order.id,
-          product_id: l.product_id,
-          quantity: l.quantity,
-          price: l.price,
-        }))
+    const { data: created, error: rpcErr } = await supabaseAdmin.rpc(
+      "create_checkout_order",
+      {
+        p_user_id: user.id,
+        p_items: cartLines.map((line) => ({
+          product_id: line.productId,
+          qty: line.qty,
+        })),
+        p_warehouse_id: warehouseId,
+        p_delivery_type: deliveryType,
+        p_delivery_address: deliveryAddress,
+        p_customer_name: customerName || null,
+        p_customer_phone: customerPhone,
+        p_cart_id: cartId,
+        p_idempotency_key: idempotencyKey,
+      }
+    );
+    if (rpcErr) throw rpcErr;
+    if (!created?.ok) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: created?.error || "Не удалось создать заказ",
+          shortfalls: created?.shortfalls,
+        },
+        { status: created?.http_status || 400 }
       );
-      if (itemsErr) {
-        // Roll back partial order — no orphan header without items.
-        await supabaseAdmin.from("orders").delete().eq("id", order.id);
-        throw itemsErr;
-      }
-    } else {
-      // Verify trigger populated items; if empty, fail closed and delete order.
-      const { count: itemCount } = await supabaseAdmin
-        .from("order_items")
-        .select("id", { count: "exact", head: true })
-        .eq("order_id", order.id);
-      if (!itemCount) {
-        await supabaseAdmin.from("orders").delete().eq("id", order.id);
-        throw new Error(
-          "order_items empty after cart trigger — заказ отменён (fail closed)"
-        );
-      }
     }
 
     return NextResponse.json({
       ok: true,
-      order,
+      order: created.order,
+      idempotent: Boolean(created.idempotent),
       message: "Заказ создан. Оплата онлайн не требуется.",
-      items_source: cartId ? "cart_trigger" : "manual",
     });
   } catch (err: any) {
     console.error("orders/create", err?.message || err);

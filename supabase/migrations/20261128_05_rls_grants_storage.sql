@@ -15,7 +15,9 @@ AS $$
   SELECT EXISTS (
     SELECT 1 FROM public.profiles p
     WHERE p.id = auth.uid()
-      AND lower(COALESCE(p.role, '')) IN ('admin', 'director', 'staff', 'cms')
+      AND lower(COALESCE(p.role, '')) IN (
+        'admin', 'director', 'staff', 'cms', 'developer', 'accountant'
+      )
   );
 $$;
 
@@ -234,6 +236,8 @@ BEGIN
           'apply_onec_catalog_plan','claim_order_for_1c','finalize_order_1c_export',
           'mark_order_1c_needs_reconciliation','release_order_1c_claim',
           'consume_auth_otp','bump_auth_otp_attempts','cleanup_expired_auth_otp',
+          'upsert_auth_otp','check_auth_otp_rate','reserve_auth_otp_send',
+          'create_checkout_order',
           'try_onec_sync_lock','release_onec_sync_lock'
         )
         OR p.proname LIKE 'decrease_stock%'
@@ -253,34 +257,107 @@ BEGIN
     EXECUTE 'REVOKE ALL ON FUNCTION public.orders_sales_period(integer) FROM PUBLIC, anon';
     EXECUTE 'GRANT EXECUTE ON FUNCTION public.orders_sales_period(integer) TO authenticated, service_role';
   END IF;
-EXCEPTION WHEN OTHERS THEN
-  RAISE NOTICE 'orders_sales_period skipped: %', SQLERRM;
-END $$;
-
--- Storage public read / staff write for products bucket
-DO $$
-BEGIN
   IF EXISTS (
-    SELECT 1 FROM information_schema.tables
-    WHERE table_schema = 'storage' AND table_name = 'objects'
+    SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+    WHERE n.nspname='public' AND p.proname='orders_sales_by_days'
   ) THEN
-    EXECUTE 'ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY';
-    EXECUTE 'DROP POLICY IF EXISTS products_images_public_read ON storage.objects';
-    EXECUTE 'DROP POLICY IF EXISTS products_images_staff_write ON storage.objects';
-    EXECUTE $p$
-      CREATE POLICY products_images_public_read ON storage.objects
-        FOR SELECT TO anon, authenticated
-        USING (bucket_id = 'products')
-    $p$;
-    EXECUTE $p$
-      CREATE POLICY products_images_staff_write ON storage.objects
-        FOR ALL TO authenticated
-        USING (bucket_id = 'products' AND public.is_staff_admin())
-        WITH CHECK (bucket_id = 'products' AND public.is_staff_admin())
-    $p$;
+    EXECUTE 'REVOKE ALL ON FUNCTION public.orders_sales_by_days(integer) FROM PUBLIC, anon';
+    EXECUTE 'GRANT EXECUTE ON FUNCTION public.orders_sales_by_days(integer) TO authenticated, service_role';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+    WHERE n.nspname='public' AND p.proname='orders_sales_last_7_days'
+  ) THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.orders_sales_last_7_days() FROM PUBLIC, anon';
+    EXECUTE 'GRANT EXECUTE ON FUNCTION public.orders_sales_last_7_days() TO authenticated, service_role';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+    WHERE n.nspname='public' AND p.proname='sum_orders_total'
+  ) THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.sum_orders_total() FROM PUBLIC, anon';
+    EXECUTE 'GRANT EXECUTE ON FUNCTION public.sum_orders_total() TO authenticated, service_role';
   END IF;
 EXCEPTION WHEN OTHERS THEN
-  RAISE NOTICE 'storage policies skipped: %', SQLERRM;
+  RAISE NOTICE 'orders sales grants skipped: %', SQLERRM;
+END $$;
+
+-- Storage policies. storage.objects is owned by supabase_storage_admin on
+-- hosted Supabase and on local Supabase. The dashboard SQL editor runs as
+-- postgres, which is superuser there and can SET ROLE to the owner.
+-- Local CLI postgres is not that owner and is not superuser: this block then
+-- raises while the old anon write policies still exist, and skips only after
+-- they are already gone. Do not apply it against Production from the agent.
+-- Operator steps are in RELEASE-CHECKLIST.md.
+DO $$
+DECLARE
+  obj_owner name;
+  is_super boolean;
+  dangerous boolean;
+BEGIN
+  SELECT pg_get_userbyid(c.relowner) INTO obj_owner
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'storage' AND c.relname = 'objects';
+
+  IF obj_owner IS NULL THEN
+    RAISE NOTICE 'storage.objects is absent; storage policies skipped';
+    RETURN;
+  END IF;
+
+  SELECT rolsuper INTO is_super FROM pg_roles WHERE rolname = current_user;
+  dangerous := EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname = 'storage'
+      AND tablename = 'objects'
+      AND policyname IN (
+        'Allow anyone to read 1ffihep_1',
+        'Allow anyone to read 1ffihep_2',
+        'Allow anyone to read 1ffihep_3',
+        'products_policy 1ifhysk_1',
+        'products_policy 1ifhysk_2',
+        'products_policy 1ifhysk_3'
+      )
+  );
+
+  IF current_user IS DISTINCT FROM obj_owner
+     AND NOT COALESCE(is_super, false)
+     AND NOT pg_has_role(current_user, obj_owner, 'MEMBER') THEN
+    IF dangerous THEN
+      RAISE EXCEPTION
+        'storage.objects is owned by %. Apply this migration as that role or as a superuser (hosted SQL editor: postgres can SET ROLE to the owner). Current user: %',
+        obj_owner, current_user;
+    END IF;
+    RAISE NOTICE
+      'storage write policies already removed; % is not owner %',
+      current_user, obj_owner;
+    RETURN;
+  END IF;
+
+  IF current_user IS DISTINCT FROM obj_owner THEN
+    EXECUTE format('SET LOCAL ROLE %I', obj_owner);
+  END IF;
+
+  EXECUTE 'ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY';
+  EXECUTE 'DROP POLICY IF EXISTS "Allow anyone to read 1ffihep_1" ON storage.objects';
+  EXECUTE 'DROP POLICY IF EXISTS "Allow anyone to read 1ffihep_2" ON storage.objects';
+  EXECUTE 'DROP POLICY IF EXISTS "Allow anyone to read 1ffihep_3" ON storage.objects';
+  EXECUTE 'DROP POLICY IF EXISTS "products_policy 1ifhysk_1" ON storage.objects';
+  EXECUTE 'DROP POLICY IF EXISTS "products_policy 1ifhysk_2" ON storage.objects';
+  EXECUTE 'DROP POLICY IF EXISTS "products_policy 1ifhysk_3" ON storage.objects';
+  EXECUTE 'DROP POLICY IF EXISTS products_images_public_read ON storage.objects';
+  EXECUTE 'DROP POLICY IF EXISTS products_images_staff_write ON storage.objects';
+  EXECUTE $p$
+    CREATE POLICY products_images_public_read ON storage.objects
+      FOR SELECT TO anon, authenticated
+      USING (bucket_id = 'products')
+  $p$;
+  EXECUTE $p$
+    CREATE POLICY products_images_staff_write ON storage.objects
+      FOR ALL TO authenticated
+      USING (bucket_id = 'products' AND public.is_staff_admin())
+      WITH CHECK (bucket_id = 'products' AND public.is_staff_admin())
+  $p$;
 END $$;
 
 GRANT SELECT ON TABLE public.products TO anon, authenticated;

@@ -122,56 +122,26 @@ export async function checkPersistentSendRate(
 
   if (isSupabaseAdminConfigured()) {
     const sb = getSupabaseAdmin();
-    // Cooldown via last_sent_at on auth_otp_codes
-    const { data: existing } = await sb
-      .from("auth_otp_codes")
-      .select("last_sent_at, attempts, max_attempts")
-      .eq("phone", phone)
-      .maybeSingle();
-    if (existing?.last_sent_at) {
-      const elapsed =
-        Date.now() - new Date(existing.last_sent_at).getTime();
-      if (elapsed < MIN_RESEND_MS) {
-        const retryAfterSec = Math.ceil((MIN_RESEND_MS - elapsed) / 1000);
-        return {
-          ok: false,
-          retryAfterSec,
-          error: `Подождите ${retryAfterSec} сек. перед повторной отправкой`,
-        };
-      }
-    }
-
-    const phoneRate = await sb.rpc("check_auth_otp_rate", {
-      p_bucket: `phone:${phone}`,
-      p_max: MAX_PER_HOUR,
+    const reserved = await sb.rpc("reserve_auth_otp_send", {
+      p_phone: phone,
+      p_ip: ip || "",
+      p_cooldown_seconds: Math.ceil(MIN_RESEND_MS / 1000),
+      p_phone_max: MAX_PER_HOUR,
+      p_ip_max: MAX_PER_IP_HOUR,
       p_window_seconds: 3600,
     });
-    if (!phoneRate.error && phoneRate.data?.ok === false) {
+    if (reserved.error) {
+      if (!allowOtpMemoryFallback()) throw reserved.error;
+    } else if (reserved.data?.ok === false) {
       return {
         ok: false,
-        retryAfterSec: phoneRate.data.retry_after_sec || 3600,
-        error: "Слишком много SMS на этот номер. Попробуйте позже.",
+        retryAfterSec: reserved.data.retry_after_sec || 60,
+        error: reserved.data.error || "Слишком много запросов кода",
       };
-    }
-
-    if (ip) {
-      const ipRate = await sb.rpc("check_auth_otp_rate", {
-        p_bucket: `ip:${ip}`,
-        p_max: MAX_PER_IP_HOUR,
-        p_window_seconds: 3600,
-      });
-      if (!ipRate.error && ipRate.data?.ok === false) {
-        return {
-          ok: false,
-          retryAfterSec: ipRate.data.retry_after_sec || 3600,
-          error: "Слишком много запросов с этого IP. Попробуйте позже.",
-        };
-      }
-    }
-
-    if (!phoneRate.error) return { ok: true };
-    if (!allowOtpMemoryFallback()) {
-      throw phoneRate.error;
+    } else if (reserved.data?.ok === true) {
+      return { ok: true };
+    } else if (!allowOtpMemoryFallback()) {
+      throw new Error("OTP rate limit returned no result");
     }
   } else if (!allowOtpMemoryFallback()) {
     throw new Error("OTP persistent store unavailable");

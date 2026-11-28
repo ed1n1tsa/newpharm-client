@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import Image from 'next/image'
 import Link from 'next/link'
 import {
@@ -46,6 +46,7 @@ export default function CheckoutContent() {
     waText: string
   } | null>(null)
   const [prefsReady, setPrefsReady] = useState(false)
+  const idempotencyKey = useRef<string | null>(null)
 
   const deliveryCost = deliveryType === 'delivery' ? 1000 : 0
   const grandTotal = total + deliveryCost
@@ -146,6 +147,7 @@ export default function CheckoutContent() {
       const snapshotItems = [...items]
       const snapshotFit = selectedFit
       const snapshotTotal = grandTotal
+      if (!idempotencyKey.current) idempotencyKey.current = crypto.randomUUID()
 
       const res = await fetch('/api/orders/create', {
         method: 'POST',
@@ -166,6 +168,7 @@ export default function CheckoutContent() {
           delivery_cost: deliveryCost,
           customer_name: fullName.trim(),
           customer_phone: phone,
+          idempotency_key: idempotencyKey.current,
         }),
       })
       const data = await res.json()

@@ -50,9 +50,14 @@ export default function PhoneAuthPanel({
       }
 
       setPhone(normalized);
-      setHint(`Код отправлен по SMS на ${formatPhoneDisplay(normalized)}`);
+      if (data.mode === "mock" && typeof data.devCode === "string") {
+        setHint("Локальный код без SMS. Реальные сообщения не отправлялись.");
+        setCode(data.devCode);
+      } else {
+        setHint(`Код отправлен по SMS на ${formatPhoneDisplay(normalized)}`);
+        setCode("");
+      }
       setStep("otp");
-      setCode("");
     } catch (err: any) {
       setError(err?.message || "Ошибка отправки");
     } finally {

@@ -7,7 +7,8 @@ Versioned SQL for local review. **Do not apply to Production from the Cloud Agen
 1. `20261128_02_auth_otp_codes.sql` — OTP tables + consume/upsert/rate/cleanup RPCs (service_role only).
 2. `20261128_03_apply_onec_catalog_plan.sql` — atomic catalog apply with `pg_try_advisory_xact_lock`; uses `warehouses.external_id` (existing Production column). Drops obsolete session lock RPCs. Unique indexes use `IF NOT EXISTS`.
 3. `20261128_04_claim_order_1c.sql` — claim/finalize/reconcile/release using `orders.one_c_status` + `sent_to_1c_at` (does not overwrite `orders.status`).
-4. `20261128_05_rls_grants_storage.sql` — RLS/grants/Storage + revoke dangerous RPCs.
+4. `20261128_05_rls_grants_storage.sql` — RLS/grants/Storage + revoke dangerous RPCs. Storage policies run only when the session owns `storage.objects` or can `SET ROLE` to that owner (hosted SQL editor superuser). Otherwise the migration raises while the old anon write policies still exist.
+5. `20261128_06_checkout_order.sql` — atomic order + items, server price, checkout idempotency key. Checkout does not copy `cart_items.price`.
 
 **Removed:** `20261128_01_warehouses_external_id.sql` (duplicate `external_id_1c` column — incompatible with Production).
 
@@ -28,6 +29,7 @@ psql "$DATABASE_URL" -f supabase/migrations/20261128_02_auth_otp_codes.sql
 psql "$DATABASE_URL" -f supabase/migrations/20261128_03_apply_onec_catalog_plan.sql
 psql "$DATABASE_URL" -f supabase/migrations/20261128_04_claim_order_1c.sql
 psql "$DATABASE_URL" -f supabase/migrations/20261128_05_rls_grants_storage.sql
+psql "$DATABASE_URL" -f supabase/migrations/20261128_06_checkout_order.sql
 psql "$DATABASE_URL" -f scripts/test-rls-matrix.sql
 psql "$DATABASE_URL" -f scripts/test-pg-integration.sql
 ```
@@ -44,6 +46,6 @@ psql "$DATABASE_URL" -f scripts/test-pg-integration.sql
 ## Compatibility notes
 
 - Warehouses match 1C via existing `warehouses.external_id`.
-- Checkout prefers `orders.cart_id` so `copy_cart_to_order_items` owns line copy (no double insert).
+- Checkout calls `create_checkout_order` (cart_id stays null). Prices come from `products`, not from the client or `cart_items`. A repeated `checkout_idempotency_key` returns the same order.
 - `ONEC_SYNC_ENABLED≠1` blocks all write sync/push routes; dry-run stays read-only.
 - OTP memory fallback is **forbidden** when `VERCEL_ENV=production` or `NODE_ENV=production`.

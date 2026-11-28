@@ -30,16 +30,113 @@ BEGIN
   IF (r->>'ok')::boolean THEN
     RAISE NOTICE 'PASS: apply_onec_catalog_plan empty plan ok';
   ELSE
-    RAISE NOTICE 'FAIL: apply empty plan: %', r;
+    RAISE EXCEPTION 'FAIL: apply empty plan: %', r;
   END IF;
 
-  plan := plan || jsonb_build_object('conflict_count', 2);
+  plan := plan || jsonb_build_object(
+    'conflict_count', 2,
+    'inserts', jsonb_build_array(jsonb_build_object(
+      'external_id_1c', 'LOCAL-CONFLICT-SHOULD-NOT-INSERT',
+      'name', 'conflict insert',
+      'price', 1,
+      'stock', 1
+    ))
+  );
   r := public.apply_onec_catalog_plan(plan);
-  IF (r->>'error') = 'unresolved_conflicts' THEN
-    RAISE NOTICE 'PASS: conflicts fail closed';
-  ELSE
-    RAISE NOTICE 'FAIL: expected unresolved_conflicts got %', r;
+  IF (r->>'error') IS DISTINCT FROM 'unresolved_conflicts' THEN
+    RAISE EXCEPTION 'FAIL: expected unresolved_conflicts got %', r;
   END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.products
+    WHERE external_id_1c = 'LOCAL-CONFLICT-SHOULD-NOT-INSERT'
+  ) THEN
+    RAISE EXCEPTION 'FAIL: conflict plan wrote a product';
+  END IF;
+  RAISE NOTICE 'PASS: conflicts fail closed without writes';
+END $$;
+
+-- Rollback: invalid uuid after a valid insert aborts the whole function transaction.
+DO $$
+DECLARE
+  plan jsonb;
+BEGIN
+  plan := jsonb_build_object(
+    'plan_id', 'rollback-plan',
+    'feed_fingerprint', 'rollback-fp',
+    'expected_unique', -1,
+    'strict_freshness', false,
+    'conflict_count', 0,
+    'inserts', jsonb_build_array(jsonb_build_object(
+      'external_id_1c', 'LOCAL-ROLLBACK-SKU',
+      'name', 'rollback sku',
+      'price', 10,
+      'stock', 1
+    )),
+    'price_updates', jsonb_build_array(jsonb_build_object(
+      'id', 'not-a-uuid',
+      'price', 1
+    )),
+    'stock_header_updates', '[]'::jsonb,
+    'stock_upserts', '[]'::jsonb,
+    'stock_zeros', '[]'::jsonb,
+    'deactivates', '[]'::jsonb
+  );
+  BEGIN
+    PERFORM public.apply_onec_catalog_plan(plan);
+    RAISE EXCEPTION 'FAIL: invalid price update did not abort apply';
+  EXCEPTION
+    WHEN invalid_text_representation THEN
+      NULL;
+    WHEN OTHERS THEN
+      IF SQLSTATE = '22P02' THEN
+        NULL;
+      ELSE
+        RAISE EXCEPTION 'FAIL: unexpected apply error % %', SQLSTATE, SQLERRM;
+      END IF;
+  END;
+  IF EXISTS (
+    SELECT 1 FROM public.products WHERE external_id_1c = 'LOCAL-ROLLBACK-SKU'
+  ) THEN
+    RAISE EXCEPTION 'FAIL: rollback left LOCAL-ROLLBACK-SKU';
+  END IF;
+  RAISE NOTICE 'PASS: apply rolls back partial insert';
+END $$;
+
+-- Successful atomic insert of two synthetic SKUs, then remove them.
+DO $$
+DECLARE
+  r jsonb;
+  plan jsonb;
+  n integer;
+BEGIN
+  plan := jsonb_build_object(
+    'plan_id', 'atomic-plan',
+    'feed_fingerprint', 'atomic-fp',
+    'expected_unique', -1,
+    'strict_freshness', false,
+    'conflict_count', 0,
+    'inserts', jsonb_build_array(
+      jsonb_build_object('external_id_1c', 'LOCAL-ATOMIC-1', 'name', 'atomic 1', 'price', 11, 'stock', 2),
+      jsonb_build_object('external_id_1c', 'LOCAL-ATOMIC-2', 'name', 'atomic 2', 'price', 12, 'stock', 3)
+    ),
+    'price_updates', '[]'::jsonb,
+    'stock_header_updates', '[]'::jsonb,
+    'stock_upserts', '[]'::jsonb,
+    'stock_zeros', '[]'::jsonb,
+    'deactivates', '[]'::jsonb
+  );
+  r := public.apply_onec_catalog_plan(plan);
+  IF (r->>'ok') IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION 'FAIL: atomic apply %', r;
+  END IF;
+  SELECT count(*) INTO n FROM public.products
+  WHERE external_id_1c IN ('LOCAL-ATOMIC-1', 'LOCAL-ATOMIC-2')
+    AND is_active IS FALSE;
+  IF n <> 2 THEN
+    RAISE EXCEPTION 'FAIL: expected 2 inactive inserts, got %', n;
+  END IF;
+  DELETE FROM public.products WHERE external_id_1c IN ('LOCAL-ATOMIC-1', 'LOCAL-ATOMIC-2');
+  RAISE NOTICE 'PASS: atomic insert of inactive products';
 END $$;
 
 -- OTP TTL + one-time + parallel consume
@@ -47,25 +144,76 @@ DO $$
 DECLARE
   r1 jsonb;
   r2 jsonb;
-  phone text := '+77001110000';
+  v_phone text := '+77001110000';
   hash text := repeat('ab', 32);
 BEGIN
-  PERFORM public.upsert_auth_otp(phone, hash, now() + interval '5 minutes', 5);
-  r1 := public.consume_auth_otp(phone, hash, now());
-  r2 := public.consume_auth_otp(phone, hash, now());
-  IF (r1->>'ok')::boolean AND (r2->>'ok') IS DISTINCT FROM true THEN
+  PERFORM public.upsert_auth_otp(v_phone, hash, now() + interval '5 minutes', 5);
+  r1 := public.consume_auth_otp(v_phone, hash, now());
+  r2 := public.consume_auth_otp(v_phone, hash, now());
+  IF (r1->>'ok')::boolean AND COALESCE((r2->>'ok')::boolean, false) = false THEN
     RAISE NOTICE 'PASS: OTP one-time consume';
   ELSE
-    RAISE NOTICE 'FAIL: OTP consume r1=% r2=%', r1, r2;
+    RAISE EXCEPTION 'FAIL: OTP consume r1=% r2=%', r1, r2;
   END IF;
 
-  PERFORM public.upsert_auth_otp(phone, hash, now() - interval '1 minute', 5);
-  r1 := public.consume_auth_otp(phone, hash, now());
-  IF (r1->>'ok') IS DISTINCT FROM true THEN
+  PERFORM public.upsert_auth_otp(v_phone, hash, now() - interval '1 minute', 5);
+  r1 := public.consume_auth_otp(v_phone, hash, now());
+  IF (r1->>'ok') IS DISTINCT FROM 'true' THEN
     RAISE NOTICE 'PASS: expired OTP rejected';
   ELSE
-    RAISE NOTICE 'FAIL: expired OTP accepted';
+    RAISE EXCEPTION 'FAIL: expired OTP accepted';
   END IF;
+
+  -- Resend while the code is still valid keeps the attempt counter.
+  PERFORM public.upsert_auth_otp(v_phone, hash, now() + interval '5 minutes', 5);
+  PERFORM public.consume_auth_otp(v_phone, repeat('cd', 32), now());
+  PERFORM public.consume_auth_otp(v_phone, repeat('cd', 32), now());
+  PERFORM public.upsert_auth_otp(v_phone, hash, now() + interval '5 minutes', 5);
+  IF (SELECT attempts FROM public.auth_otp_codes WHERE phone = v_phone) <> 2 THEN
+    RAISE EXCEPTION 'FAIL: resend reset attempts while code still valid';
+  END IF;
+  RAISE NOTICE 'PASS: resend keeps attempts';
+
+  -- After expiry, the next send resets attempts and the new code works.
+  UPDATE public.auth_otp_codes
+  SET attempts = 5, expires_at = now() - interval '1 minute'
+  WHERE phone = v_phone;
+  PERFORM public.upsert_auth_otp(v_phone, hash, now() + interval '5 minutes', 5);
+  IF (SELECT attempts FROM public.auth_otp_codes WHERE phone = v_phone) <> 0 THEN
+    RAISE EXCEPTION 'FAIL: attempts not reset after lockout expiry';
+  END IF;
+  r1 := public.consume_auth_otp(v_phone, hash, now());
+  IF (r1->>'ok') IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION 'FAIL: new code after expiry rejected %', r1;
+  END IF;
+  RAISE NOTICE 'PASS: attempts reset after expiry';
+  DELETE FROM public.auth_otp_codes WHERE phone = v_phone;
+END $$;
+
+-- Rate window uses now(), frozen inside one transaction, so the wait is between statements.
+DELETE FROM public.auth_otp_rate_limits WHERE bucket = '+77001110000:win';
+DO $$
+DECLARE
+  r jsonb;
+BEGIN
+  PERFORM public.check_auth_otp_rate('+77001110000:win', 1, 1);
+  r := public.check_auth_otp_rate('+77001110000:win', 1, 1);
+  IF (r->>'ok') IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'FAIL: rate limit did not trip %', r;
+  END IF;
+  RAISE NOTICE 'PASS: OTP rate limit trips';
+END $$;
+\! sleep 2
+DO $$
+DECLARE
+  r jsonb;
+BEGIN
+  r := public.check_auth_otp_rate('+77001110000:win', 1, 1);
+  IF (r->>'ok') IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION 'FAIL: rate window did not reset %', r;
+  END IF;
+  DELETE FROM public.auth_otp_rate_limits WHERE bucket = '+77001110000:win';
+  RAISE NOTICE 'PASS: OTP rate window reset';
 END $$;
 
 -- Order claim exclusivity
@@ -86,16 +234,26 @@ BEGIN
 
   c1 := public.claim_order_for_1c(oid, 'key-' || oid::text);
   c2 := public.claim_order_for_1c(oid, 'key-' || oid::text);
-  IF (c1->>'claimed')::boolean AND (c2->>'claimed') IS DISTINCT FROM true THEN
-    RAISE NOTICE 'PASS: parallel claim exclusive';
+  IF (c1->>'claimed') = 'true' AND COALESCE(c2->>'claimed', 'false') <> 'true' THEN
+    RAISE NOTICE 'PASS: second claim does not double-export';
   ELSE
-    RAISE NOTICE 'FAIL: claim c1=% c2=%', c1, c2;
+    RAISE EXCEPTION 'FAIL: claim c1=% c2=%', c1, c2;
+  END IF;
+
+  IF (SELECT status FROM public.orders WHERE id = oid) IS DISTINCT FROM 'new' THEN
+    RAISE EXCEPTION 'FAIL: claim overwrote orders.status';
   END IF;
 
   PERFORM public.mark_order_1c_needs_reconciliation(oid, 'timeout_test');
-  RAISE NOTICE 'PASS: needs_reconciliation set (verify no auto-retry in app)';
-EXCEPTION WHEN OTHERS THEN
-  RAISE NOTICE 'SKIP/INFO order claim: %', SQLERRM;
+  IF (SELECT one_c_status FROM public.orders WHERE id = oid) IS DISTINCT FROM 'needs_reconciliation' THEN
+    RAISE EXCEPTION 'FAIL: needs_reconciliation not set';
+  END IF;
+  c2 := public.claim_order_for_1c(oid, 'key-' || oid::text);
+  IF (c2->>'claimed') = 'true' THEN
+    RAISE EXCEPTION 'FAIL: claim allowed after reconciliation %', c2;
+  END IF;
+  DELETE FROM public.orders WHERE id = oid;
+  RAISE NOTICE 'PASS: timeout moves to needs_reconciliation and blocks retry';
 END $$;
 
 DO $$ BEGIN RAISE NOTICE '=== pg integration script finished ==='; END $$;

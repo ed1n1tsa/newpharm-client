@@ -1,10 +1,18 @@
 import { phoneDigits } from "@/lib/phone";
+import { isProductionRuntime } from "@/lib/otp-crypto";
 
 const MOBIZON_API_BASE =
   process.env.MOBIZON_API_BASE || "https://api.mobizon.kz/service";
 
 export function hasMobizonKey(): boolean {
   return Boolean(process.env.MOBIZON_API_KEY?.trim());
+}
+
+/** Local `next dev` only. Production runtime never takes this path. */
+export function isMobizonMock(): boolean {
+  if (isProductionRuntime()) return false;
+  const v = process.env.MOBIZON_MOCK?.trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes";
 }
 
 export type MobizonSendResult = {

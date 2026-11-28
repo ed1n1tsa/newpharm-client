@@ -97,17 +97,17 @@ BEGIN
     LIMIT 1;
 
     IF product_uuid IS NULL THEN
+      -- Production products has updated_at but no created_at.
       INSERT INTO public.products (
-        name, category, price, stock, image_url, external_id_1c, is_active, created_at, updated_at
+        name, category, price, stock, image_url, external_id_1c, is_active, updated_at
       ) VALUES (
         COALESCE(ins->>'name', 'Без названия'),
         NULLIF(ins->>'category', ''),
         COALESCE((ins->>'price')::numeric, 0),
-        COALESCE((ins->>'stock')::integer, 0),
+        COALESCE((ins->>'stock')::numeric, 0),
         NULLIF(ins->>'image_url', ''),
         ext_id,
         false,
-        now(),
         now()
       );
       inserted_count := inserted_count + 1;
@@ -127,7 +127,7 @@ BEGIN
   FOR upd IN SELECT * FROM jsonb_array_elements(COALESCE(p_plan->'stock_header_updates', '[]'::jsonb))
   LOOP
     UPDATE public.products
-    SET stock = (upd->>'stock')::integer, updated_at = now()
+    SET stock = (upd->>'stock')::numeric, updated_at = now()
     WHERE id = (upd->>'id')::uuid;
     IF FOUND THEN
       updated_stock_count := updated_stock_count + 1;
@@ -154,7 +154,7 @@ BEGIN
     VALUES (
       product_uuid,
       warehouse_uuid,
-      COALESCE((stock_row->>'quantity')::integer, 0),
+      COALESCE((stock_row->>'quantity')::numeric, 0),
       now()
     )
     ON CONFLICT (product_id, warehouse_id)

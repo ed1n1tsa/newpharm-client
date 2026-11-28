@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { normalizePhone } from "@/lib/phone";
-import { hasMobizonKey, sendMobizonSms } from "@/lib/mobizon";
+import { hasMobizonKey, isMobizonMock, sendMobizonSms } from "@/lib/mobizon";
+import { isProductionRuntime } from "@/lib/otp-crypto";
 import {
   checkPersistentSendRate,
   generateOtpCode,
@@ -33,7 +34,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (!hasMobizonKey()) {
+    const mock = isMobizonMock();
+    if (!mock && !hasMobizonKey()) {
       return NextResponse.json(
         {
           ok: false,
@@ -60,20 +62,24 @@ export async function POST(req: NextRequest) {
     }
 
     const code = generateOtpCode();
-    const text = `NewPharm: kod ${code}`;
-    const sms = await sendMobizonSms({ phoneE164: phone, text });
-    if (!sms.ok) {
-      console.error("mobizon send failed", sms.code, sms.error);
-      return NextResponse.json(
-        {
-          ok: false,
-          error:
-            sms.error ||
-            "Не удалось отправить SMS. Проверьте ключ Mobizon и баланс.",
-          mobizonCode: sms.code,
-        },
-        { status: 502 }
-      );
+    let messageId: number | string | null = null;
+    if (!mock) {
+      const text = `NewPharm: kod ${code}`;
+      const sms = await sendMobizonSms({ phoneE164: phone, text });
+      if (!sms.ok) {
+        console.error("mobizon send failed", sms.code, sms.error);
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              sms.error ||
+              "Не удалось отправить SMS. Проверьте ключ Mobizon и баланс.",
+            mobizonCode: sms.code,
+          },
+          { status: 502 }
+        );
+      }
+      messageId = sms.messageId ?? null;
     }
 
     await saveOtp(phone, code);
@@ -81,11 +87,12 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       ok: true,
-      mode: "mobizon",
+      mode: mock ? "mock" : "mobizon",
       phone,
       ttlSec: OTP_TTL_SECONDS,
-      messageId: sms.messageId ?? null,
-      message: "Код отправлен по SMS",
+      messageId,
+      message: mock ? "Локальный код выдан без SMS" : "Код отправлен по SMS",
+      ...(mock && !isProductionRuntime() ? { devCode: code } : {}),
     });
   } catch (err: any) {
     console.error("phone/send", err?.message || err);
