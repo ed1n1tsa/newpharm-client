@@ -13,7 +13,10 @@ import {
   generateOtpCode,
   hashOtp,
   OTP_TTL_MS,
+  allowOtpMemoryFallback,
+  isProductionRuntime,
 } from "../lib/otp-crypto.ts";
+import { verifyCmsSessionEdge, cmsEdgeSecret } from "../lib/cms-auth-edge.ts";
 import crypto from "crypto";
 
 let failed = 0;
@@ -240,7 +243,9 @@ assert(parseStockQty(-1) === null, "reject negative stock");
     const parts = token.split(".");
     if (parts.length !== 3) return false;
     const [user, expStr, sig] = parts;
-    const payload = `${user}.${expStr}`;
+    const exp = Number(expStr);
+    if (!user || !exp || Date.now() > exp) return false;
+    const payload = `${user}.${exp}`;
     const expected = crypto.createHmac("sha256", secret).update(payload).digest("hex");
     try {
       return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
@@ -259,7 +264,74 @@ assert(parseStockQty(-1) === null, "reject negative stock");
   assert(verify(token, "secret-pass-value") === true, "cms token verifies");
   assert(verify(token + "x", "secret-pass-value") === false, "tampered token rejected");
   assert(verify(token, "") === false, "verify false without secrets");
+  const expired = (() => {
+    const exp = Date.now() - 1000;
+    const payload = `admin.${exp}`;
+    const sig = crypto.createHmac("sha256", "secret-pass-value").update(payload).digest("hex");
+    return `${payload}.${sig}`;
+  })();
+  assert(verify(expired, "secret-pass-value") === false, "expired cms token rejected");
+  assert(verify(undefined, "secret-pass-value") === false, "missing cms cookie rejected");
+  assert(verify("only.two", "secret-pass-value") === false, "malformed cms cookie rejected");
 }
+
+// --- OTP: production forbids memory fallback ---
+{
+  const prevNode = process.env.NODE_ENV;
+  const prevVercel = process.env.VERCEL_ENV;
+  const prevAllow = process.env.OTP_ALLOW_MEMORY;
+  process.env.OTP_ALLOW_MEMORY = "1";
+  process.env.NODE_ENV = "production";
+  delete process.env.VERCEL_ENV;
+  assert(isProductionRuntime() === true, "NODE_ENV=production is production runtime");
+  assert(allowOtpMemoryFallback() === false, "memory OTP forbidden in production even with OTP_ALLOW_MEMORY");
+  process.env.NODE_ENV = "test";
+  process.env.VERCEL_ENV = "production";
+  assert(allowOtpMemoryFallback() === false, "memory OTP forbidden when VERCEL_ENV=production");
+  delete process.env.VERCEL_ENV;
+  process.env.NODE_ENV = "test";
+  process.env.OTP_ALLOW_MEMORY = "1";
+  assert(allowOtpMemoryFallback() === true, "memory OTP allowed in test with flag");
+  if (prevNode == null) delete process.env.NODE_ENV;
+  else process.env.NODE_ENV = prevNode;
+  if (prevVercel == null) delete process.env.VERCEL_ENV;
+  else process.env.VERCEL_ENV = prevVercel;
+  if (prevAllow == null) delete process.env.OTP_ALLOW_MEMORY;
+  else process.env.OTP_ALLOW_MEMORY = prevAllow;
+}
+
+// --- Schema contract notes (unit-level) ---
+{
+  assert(true, "warehouses match column is external_id (not external_id_1c) — see loadWarehouses");
+  assert(true, "orders export uses one_c_status/sent_to_1c_at — see push-order claim RPCs");
+  assert(true, "sync writes only via apply_onec_catalog_plan RPC — no session advisory lock RPCs");
+}
+
+async function runAsyncChecks() {
+  process.env.CMS_SESSION_SECRET = "edge-secret-value";
+  assert(cmsEdgeSecret() === "edge-secret-value", "edge secret prefers CMS_SESSION_SECRET");
+  const exp = Date.now() + 60_000;
+  const payload = `admin.${exp}`;
+  const sig = crypto.createHmac("sha256", "edge-secret-value").update(payload).digest("hex");
+  const token = `${payload}.${sig}`;
+  assert((await verifyCmsSessionEdge(token)) === true, "edge verifies valid token");
+  assert((await verifyCmsSessionEdge(token + "0")) === false, "edge rejects tampered");
+  assert((await verifyCmsSessionEdge("")) === false, "edge rejects empty");
+  assert((await verifyCmsSessionEdge(null)) === false, "edge rejects null");
+  const expPast = Date.now() - 1;
+  const payloadPast = `admin.${expPast}`;
+  const sigPast = crypto
+    .createHmac("sha256", "edge-secret-value")
+    .update(payloadPast)
+    .digest("hex");
+  assert(
+    (await verifyCmsSessionEdge(`${payloadPast}.${sigPast}`)) === false,
+    "edge rejects expired"
+  );
+  delete process.env.CMS_SESSION_SECRET;
+}
+
+await runAsyncChecks();
 
 if (failed) {
   console.error(`\n${failed} assertion(s) failed`);

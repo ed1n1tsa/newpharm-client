@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "test:onec-merge": "tsx scripts/test-onec-merge.mjs",
     "test:onec-safe": "OTP_ALLOW_MEMORY=1 NODE_ENV=test tsx scripts/test-onec-safe-sync.mjs",
+    "test:pg": "echo 'Requires local Postgres: psql $DATABASE_URL -f scripts/test-rls-matrix.sql && psql $DATABASE_URL -f scripts/test-pg-integration.sql'",
     "test": "npm run test:onec-merge && npm run test:onec-safe"
   },
   "dependencies": {

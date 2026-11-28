@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   detectCategory,
@@ -12,8 +13,6 @@ import {
 } from "@/lib/onec-sync-gate";
 
 const PLACEHOLDER_IMAGE = "/images/product.png";
-const PRODUCT_CHUNK = 200;
-const STOCK_CHUNK = 500;
 
 export type SyncCatalogOptions = {
   dryRun?: boolean;
@@ -123,7 +122,8 @@ type ExistingProduct = {
 type WarehouseRow = {
   id: string;
   name: string;
-  external_id_1c: string | null;
+  /** Production column used to match 1C warehouse ids */
+  external_id: string | null;
 };
 
 type StockRow = {
@@ -132,12 +132,7 @@ type StockRow = {
   quantity: number | null;
 };
 
-function chunk<T>(arr: T[], size: number): T[][] {
-  const out: T[][] = [];
-  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
-  return out;
-}
-
+/** Process-local mutex only — real cross-instance lock is pg_try_advisory_xact_lock inside apply_onec_catalog_plan. */
 let syncLock: Promise<void> | null = null;
 
 async function withSyncLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -160,22 +155,10 @@ async function withSyncLock<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-async function tryDbAdvisoryLock(sb: SupabaseClient): Promise<() => Promise<void>> {
-  try {
-    const { data, error } = await sb.rpc("try_onec_sync_lock");
-    if (error || data !== true) {
-      return async () => undefined;
-    }
-    return async () => {
-      try {
-        await sb.rpc("release_onec_sync_lock");
-      } catch {
-        /* ignore */
-      }
-    };
-  } catch {
-    return async () => undefined;
-  }
+function feedFingerprint(externalIds: string[]): string {
+  return createHash("sha256")
+    .update(externalIds.slice().sort().join("|"))
+    .digest("hex");
 }
 
 async function loadAllProducts(sb: SupabaseClient): Promise<ExistingProduct[]> {
@@ -202,16 +185,10 @@ async function loadAllProducts(sb: SupabaseClient): Promise<ExistingProduct[]> {
 async function loadWarehouses(sb: SupabaseClient): Promise<WarehouseRow[]> {
   const { data, error } = await sb
     .from("warehouses")
-    .select("id, name, external_id_1c")
+    .select("id, name, external_id")
     .eq("is_active", true);
   if (error) {
-    // Column may not exist yet — fall back without external_id
-    const fb = await sb.from("warehouses").select("id, name").eq("is_active", true);
-    if (fb.error) throw fb.error;
-    return ((fb.data || []) as { id: string; name: string }[]).map((w) => ({
-      ...w,
-      external_id_1c: null,
-    }));
+    throw error;
   }
   return (data || []) as WarehouseRow[];
 }
@@ -242,7 +219,7 @@ function matchWarehouseByExternalId(
   const key = String(onecWhId ?? "").trim();
   if (!key) return null;
   const hits = warehouses.filter(
-    (w) => w.external_id_1c && String(w.external_id_1c).trim() === key
+    (w) => w.external_id && String(w.external_id).trim() === key
   );
   if (hits.length === 1) return hits[0];
   return null;
@@ -342,12 +319,9 @@ async function syncCatalogFromOnecUnlocked(
   const allowSideEffects = options.allowSideEffects === true && !dryRun;
 
   const result = emptyResult(dryRun);
-  const releaseDbLock = allowSideEffects
-    ? await tryDbAdvisoryLock(sb)
-    : async () => undefined;
 
   try {
-    const { rawCount, products, raw, missingIdCount } = await fetchOnecCatalog();
+    const { rawCount, products, missingIdCount } = await fetchOnecCatalog();
     result.onecRawCount = rawCount;
     result.onecUniqueCount = products.length;
     result.onecMissingIdCount = missingIdCount;
@@ -679,218 +653,136 @@ async function syncCatalogFromOnecUnlocked(
       return result;
     }
 
-    // ——— WRITE PATH ———
-    const now = new Date().toISOString();
+    // ——— WRITE PATH: single atomic RPC (xact advisory lock inside) ———
+    if (callStocksRpc) {
+      result.stocksRpc = "blocked";
+      result.stocksRpcError =
+        "update_stocks_from_1c disabled; use apply_onec_catalog_plan only";
+      result.blockReasons.push(result.stocksRpcError);
+    }
 
-    for (const batch of chunk(toInsert, PRODUCT_CHUNK)) {
-      const rows = batch.map((p) => ({
+    const conflictCount =
+      result.priceConflictCount + result.stockConflictCount;
+    if (conflictCount > 0) {
+      result.ok = false;
+      result.error = `unresolved_conflicts=${conflictCount}`;
+      result.blockReasons.push(result.error);
+      return result;
+    }
+
+    const whById = new Map(warehouses.map((w) => [w.id, w]));
+    const priceUpdates: { id: string; price: number }[] = [];
+    const stockHeaderUpdates: { id: string; stock: number }[] = [];
+
+    for (const { product: p, existing: prev } of matched) {
+      if (
+        !p.priceConflict &&
+        p.price !== null &&
+        parsePrice(prev.price) !== p.price
+      ) {
+        priceUpdates.push({ id: prev.id, price: p.price });
+      }
+      const header = productHeaderStock.get(prev.id);
+      if (header != null && parseStockQty(prev.stock) !== header) {
+        stockHeaderUpdates.push({ id: prev.id, stock: header });
+      }
+    }
+
+    const stockUpserts: {
+      product_external_id: string;
+      warehouse_external_id: string;
+      quantity: number;
+    }[] = [];
+    const stockZeros: {
+      product_external_id: string;
+      warehouse_external_id: string;
+    }[] = [];
+
+    if (syncWarehouseStocks) {
+      for (const c of cellPlan) {
+        if (c.kind === "skipped_conflict") continue;
+        const wh = whById.get(c.warehouseId);
+        const whExt = wh?.external_id ? String(wh.external_id).trim() : "";
+        if (!whExt || !c.externalId) continue;
+        if (c.kind === "new" || c.kind === "changed") {
+          stockUpserts.push({
+            product_external_id: c.externalId,
+            warehouse_external_id: whExt,
+            quantity: c.qty,
+          });
+        } else if (
+          c.kind === "missing" &&
+          allowStockZero &&
+          result.feedComplete &&
+          !result.stockZeroBlocked
+        ) {
+          stockZeros.push({
+            product_external_id: c.externalId,
+            warehouse_external_id: whExt,
+          });
+        }
+      }
+    }
+
+    const plan = {
+      plan_id: randomUUID(),
+      feed_fingerprint: feedFingerprint(products.map((p) => p.externalId)),
+      expected_unique: result.supabaseWithExternalId,
+      strict_freshness: true,
+      conflict_count: conflictCount,
+      inserts: toInsert.map((p) => ({
         external_id_1c: p.externalId,
         name: p.name,
         category: detectCategory(p.name),
         price: p.priceConflict || p.price === null ? 0 : p.price,
         stock: productHeaderStock.get(`new:${p.externalId}`) ?? p.stock,
         image_url: PLACEHOLDER_IMAGE,
-        is_active: false,
-        updated_at: now,
-      }));
-      const { error } = await sb
-        .from("products")
-        .upsert(rows, { onConflict: "external_id_1c", ignoreDuplicates: true });
-      if (error) throw error;
-      result.inserted += rows.length;
-    }
+      })),
+      price_updates: priceUpdates,
+      stock_header_updates: stockHeaderUpdates,
+      stock_upserts: stockUpserts,
+      stock_zeros: stockZeros,
+      deactivates:
+        deactivateMissing && result.feedComplete
+          ? toDeactivate.map((r) => ({ id: r.id }))
+          : [],
+    };
 
-    // Reload to resolve new IDs
-    const refreshed = await loadAllProducts(sb);
-    const byExtRefresh = new Map<string, ExistingProduct>();
-    for (const row of refreshed) {
-      if (row.external_id_1c)
-        byExtRefresh.set(String(row.external_id_1c), row);
-    }
+    const { data: applyResult, error: applyErr } = await sb.rpc(
+      "apply_onec_catalog_plan",
+      { p_plan: plan }
+    );
+    if (applyErr) throw applyErr;
 
-    let updated = 0;
-    for (const batch of chunk(matched, 50)) {
-      const outcomes = await Promise.all(
-        batch.map(async ({ product: p, existing: prev }) => {
-          const payload: Record<string, unknown> = { updated_at: now };
-          // Never touch: is_active, name, image_url, category, short_desc, full_desc
-          if (
-            !p.priceConflict &&
-            p.price !== null &&
-            parsePrice(prev.price) !== p.price
-          ) {
-            payload.price = p.price;
-          }
-          const header = productHeaderStock.get(prev.id);
-          if (header != null && parseStockQty(prev.stock) !== header) {
-            payload.stock = header;
-          }
-          if (Object.keys(payload).length === 1) {
-            return { error: null };
-          }
-          return sb.from("products").update(payload).eq("id", prev.id);
-        })
-      );
-      for (const { error } of outcomes) {
-        if (error) throw error;
-      }
-      updated += batch.filter((_, i) => {
-        // count those that had more than updated_at — approximate via price/stock logic
-        return true;
-      }).length;
-    }
-    // recount precise updates
-    updated = 0;
-    for (const { product: p, existing: prev } of matched) {
-      const priceUp =
-        !p.priceConflict &&
-        p.price !== null &&
-        parsePrice(prev.price) !== p.price;
-      const header = productHeaderStock.get(prev.id);
-      const stockUp =
-        header != null && parseStockQty(prev.stock) !== header;
-      if (priceUp || stockUp) updated += 1;
-    }
-    result.updated = updated;
-
-    if (deactivateMissing && result.feedComplete && toDeactivate.length) {
-      for (const batch of chunk(toDeactivate, PRODUCT_CHUNK)) {
-        const ids = batch.map((r) => r.id);
-        const { error } = await sb
-          .from("products")
-          .update({ is_active: false, updated_at: now })
-          .in("id", ids);
-        if (error) throw error;
-        result.deactivated += ids.length;
-      }
-    }
-
-    if (syncWarehouseStocks) {
-      const upsertRows: {
-        product_id: string;
-        warehouse_id: string;
-        quantity: number;
-        updated_at: string;
-      }[] = [];
-
-      for (const c of cellPlan) {
-        if (c.kind === "skipped_conflict" || c.kind === "missing") continue;
-        if (!c.warehouseId) continue;
-        let productId = c.productId;
-        if (!productId) {
-          productId = byExtRefresh.get(c.externalId)?.id || "";
-        }
-        if (!productId) continue;
-        if (c.kind === "new" || c.kind === "changed") {
-          upsertRows.push({
-            product_id: productId,
-            warehouse_id: c.warehouseId,
-            quantity: c.qty,
-            updated_at: now,
-          });
-        }
-      }
-
-      for (const batch of chunk(upsertRows, STOCK_CHUNK)) {
-        const { error } = await sb.from("product_stocks").upsert(batch, {
-          onConflict: "product_id,warehouse_id",
-        });
-        if (error) throw error;
-        result.stocksUpserted += batch.length;
-      }
-
-      if (
-        allowStockZero &&
-        result.feedComplete &&
-        !result.stockZeroBlocked
-      ) {
-        const zeros = cellPlan.filter(
-          (c) => c.kind === "missing" && c.warehouseId && c.productId
+    const applied = (applyResult || {}) as Record<string, unknown>;
+    if (applied.ok !== true) {
+      result.ok = false;
+      result.error = String(applied.error || "apply_failed");
+      if (result.error === "lock_busy") {
+        result.blockReasons.push(
+          "Другой sync удерживает advisory xact lock — запись отменена (fail closed)"
         );
-        for (const batch of chunk(zeros, STOCK_CHUNK)) {
-          for (const c of batch) {
-            const { error } = await sb
-              .from("product_stocks")
-              .update({ quantity: 0, updated_at: now })
-              .eq("product_id", c.productId)
-              .eq("warehouse_id", c.warehouseId);
-            if (error) throw error;
-            result.stocksZeroed += 1;
-          }
-        }
       }
+      result.stocksRpc = "blocked";
+      return result;
     }
 
-    if (callStocksRpc) {
-      const { error } = await sb.rpc("update_stocks_from_1c", {
-        json_data: raw,
-      });
-      if (error) {
-        result.stocksRpc = "error";
-        result.stocksRpcError = error.message;
-      } else {
-        result.stocksRpc = "ok";
-      }
-    } else {
-      result.stocksRpc = "skipped";
-    }
-
-    const { error: queueErr } = await sb.from("integration_1c_queue").insert({
-      direction: "in",
-      kind: "catalog",
-      status: "imported",
-      payload_json: {
-        safe_sync: true,
-        dry_run: false,
-        feed_complete: result.feedComplete,
-        onec_raw: result.onecRawCount,
-        onec_unique: result.onecUniqueCount,
-        inserted: result.inserted,
-        updated: result.updated,
-        deactivated: result.deactivated,
-        price_changed: result.priceChangedCount,
-        price_conflicts: result.priceConflictCount,
-        stocks_upserted: result.stocksUpserted,
-        stocks_zeroed: result.stocksZeroed,
-        block_reasons: result.blockReasons,
-      },
-    });
-    if (queueErr) {
-      result.queueLogError = queueErr.message;
-      console.error("integration_1c_queue insert failed:", queueErr.message);
-    }
-
+    result.inserted = Number(applied.inserted) || 0;
+    result.updated =
+      (Number(applied.price_updates) || 0) +
+      (Number(applied.stock_header_updates) || 0);
+    result.deactivated = Number(applied.deactivated) || 0;
+    result.stocksUpserted = Number(applied.stock_upserts) || 0;
+    result.stocksZeroed = Number(applied.stock_zeros) || 0;
+    result.stocksRpc = "skipped";
     return result;
   } catch (err: any) {
     const message = err?.message || String(err);
     result.ok = false;
     result.error = message;
-    result.partial =
-      result.inserted > 0 ||
-      result.updated > 0 ||
-      result.deactivated > 0 ||
-      result.stocksUpserted > 0;
-    if (allowSideEffects) {
-      try {
-        await sb.from("integration_1c_queue").insert({
-          direction: "in",
-          kind: "catalog",
-          status: "error",
-          last_error: message,
-          payload_json: {
-            safe_sync: true,
-            dry_run: dryRun,
-            error: message,
-            partial: result.partial,
-          },
-        });
-      } catch {
-        /* ignore */
-      }
-    }
+    // Atomic RPC: either fully applied or fully rolled back — no partial writes.
+    result.partial = false;
     return result;
-  } finally {
-    await releaseDbLock();
   }
 }
 

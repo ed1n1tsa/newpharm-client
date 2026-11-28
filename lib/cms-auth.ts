@@ -5,12 +5,12 @@ export const CMS_COOKIE = "np_cms_admin";
 
 function requireSecret(): string {
   const secret =
-    process.env.CMS_ADMIN_PASSWORD?.trim() ||
     process.env.CMS_SESSION_SECRET?.trim() ||
+    process.env.CMS_ADMIN_PASSWORD?.trim() ||
     "";
   if (!secret) {
     throw new Error(
-      "CMS secrets missing: set CMS_ADMIN_PASSWORD (and optionally CMS_SESSION_SECRET)"
+      "CMS secrets missing: set CMS_SESSION_SECRET or CMS_ADMIN_PASSWORD"
     );
   }
   return secret;

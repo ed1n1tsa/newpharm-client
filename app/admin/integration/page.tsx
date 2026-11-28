@@ -197,7 +197,8 @@ export default function IntegrationPage() {
           Нужны: CMS cookie или ONE_C_SECRET/CRON_SECRET. Для write — ещё{' '}
           <code className="text-xs bg-white/80 px-1 rounded">ONEC_SYNC_ENABLED=1</code> и
           baseline <code className="text-xs bg-white/80 px-1 rounded">ONEC_EXPECTED_MIN_UNIQUE</code>.
-          Склады сопоставляются по <code className="text-xs bg-white/80 px-1 rounded">warehouses.external_id_1c</code>.
+          Склады сопоставляются по <code className="text-xs bg-white/80 px-1 rounded">warehouses.external_id</code>.
+          Запись — атомарный RPC <code className="text-xs bg-white/80 px-1 rounded">apply_onec_catalog_plan</code>.
         </div>
 
         <div className="bg-white border border-gray-200 rounded-lg p-4 shadow-sm">

@@ -216,10 +216,29 @@ export async function POST(req: NextRequest) {
         .eq("id", user.id);
     }
 
+    // Prefer cart_id so copy_cart_to_order_items trigger owns line copy (avoids duplicates).
+    const { data: cart } = await supabaseAdmin
+      .from("carts")
+      .select("id")
+      .eq("user_id", user.id)
+      .order("updated_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    let cartId: string | null = cart?.id ?? null;
+    if (cartId) {
+      const { count } = await supabaseAdmin
+        .from("cart_items")
+        .select("id", { count: "exact", head: true })
+        .eq("cart_id", cartId);
+      if (!count) cartId = null;
+    }
+
     const { data: order, error: orderErr } = await supabaseAdmin
       .from("orders")
       .insert({
         user_id: user.id,
+        cart_id: cartId,
         phone: customerPhone,
         customer_phone: customerPhone,
         customer_name: customerName || null,
@@ -230,34 +249,56 @@ export async function POST(req: NextRequest) {
         delivery_cost: deliveryCost,
         total,
         currency: "KZT",
-        // No online payment in stage 1
         payment_status: "unpaid",
         status: "new",
+        one_c_status: "pending",
         address_json:
           deliveryType === "delivery"
             ? { addressLine: deliveryAddress }
             : { pickup: true, warehouse_id: warehouseId },
       })
-      .select("id, status, payment_status, total, warehouse_id, delivery_type")
+      .select(
+        "id, status, payment_status, total, warehouse_id, delivery_type, cart_id, one_c_status"
+      )
       .single();
 
     if (orderErr || !order) throw orderErr || new Error("order insert failed");
 
-    // `order_items.total` is a generated column — do not send it.
-    const { error: itemsErr } = await supabaseAdmin.from("order_items").insert(
-      lines.map((l) => ({
-        order_id: order.id,
-        product_id: l.product_id,
-        quantity: l.quantity,
-        price: l.price,
-      }))
-    );
-    if (itemsErr) throw itemsErr;
+    // When cart_id is set, DB trigger copy_cart_to_order_items copies lines and clears cart.
+    // Manual insert only when there is no cart (avoids double order_items).
+    if (!cartId) {
+      const { error: itemsErr } = await supabaseAdmin.from("order_items").insert(
+        lines.map((l) => ({
+          order_id: order.id,
+          product_id: l.product_id,
+          quantity: l.quantity,
+          price: l.price,
+        }))
+      );
+      if (itemsErr) {
+        // Roll back partial order — no orphan header without items.
+        await supabaseAdmin.from("orders").delete().eq("id", order.id);
+        throw itemsErr;
+      }
+    } else {
+      // Verify trigger populated items; if empty, fail closed and delete order.
+      const { count: itemCount } = await supabaseAdmin
+        .from("order_items")
+        .select("id", { count: "exact", head: true })
+        .eq("order_id", order.id);
+      if (!itemCount) {
+        await supabaseAdmin.from("orders").delete().eq("id", order.id);
+        throw new Error(
+          "order_items empty after cart trigger — заказ отменён (fail closed)"
+        );
+      }
+    }
 
     return NextResponse.json({
       ok: true,
       order,
       message: "Заказ создан. Оплата онлайн не требуется.",
+      items_source: cartId ? "cart_trigger" : "manual",
     });
   } catch (err: any) {
     console.error("orders/create", err?.message || err);

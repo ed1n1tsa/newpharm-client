@@ -24,6 +24,7 @@ type RateBucket = {
 const MAX_ATTEMPTS = 5;
 const MIN_RESEND_MS = 60 * 1000;
 const MAX_PER_HOUR = 5;
+const MAX_PER_IP_HOUR = 20;
 
 type StoreShape = {
   otps: Map<string, OtpRecord>;
@@ -46,14 +47,14 @@ export {
   OTP_TTL_MS,
 };
 
-export function checkSendRate(phone: string): {
+function memoryCheckSendRate(key: string): {
   ok: boolean;
   retryAfterSec?: number;
   error?: string;
 } {
   const now = Date.now();
   const rates = memoryStore().rates;
-  const bucket = rates.get(phone) || { lastSentAt: 0, sentHour: [] };
+  const bucket = rates.get(key) || { lastSentAt: 0, sentHour: [] };
   bucket.sentHour = bucket.sentHour.filter((t) => now - t < 60 * 60 * 1000);
 
   if (bucket.lastSentAt && now - bucket.lastSentAt < MIN_RESEND_MS) {
@@ -66,31 +67,127 @@ export function checkSendRate(phone: string): {
       error: `Подождите ${retryAfterSec} сек. перед повторной отправкой`,
     };
   }
-  if (bucket.sentHour.length >= MAX_PER_HOUR) {
+  const max = key.startsWith("ip:") ? MAX_PER_IP_HOUR : MAX_PER_HOUR;
+  if (bucket.sentHour.length >= max) {
     return {
       ok: false,
       retryAfterSec: 3600,
-      error: "Слишком много SMS на этот номер. Попробуйте позже.",
+      error: "Слишком много SMS. Попробуйте позже.",
     };
   }
   return { ok: true };
 }
 
-export function markSent(phone: string) {
+export function checkSendRate(phone: string): {
+  ok: boolean;
+  retryAfterSec?: number;
+  error?: string;
+} {
+  return memoryCheckSendRate(`phone:${phone}`);
+}
+
+export function checkIpSendRate(ip: string): {
+  ok: boolean;
+  retryAfterSec?: number;
+  error?: string;
+} {
+  return memoryCheckSendRate(`ip:${ip || "unknown"}`);
+}
+
+export function markSent(phone: string, ip?: string) {
   const now = Date.now();
   const rates = memoryStore().rates;
-  const bucket = rates.get(phone) || { lastSentAt: 0, sentHour: [] };
-  bucket.lastSentAt = now;
-  bucket.sentHour = bucket.sentHour.filter((t) => now - t < 60 * 60 * 1000);
-  bucket.sentHour.push(now);
-  rates.set(phone, bucket);
+  for (const key of [`phone:${phone}`, ip ? `ip:${ip}` : null].filter(
+    Boolean
+  ) as string[]) {
+    const bucket = rates.get(key) || { lastSentAt: 0, sentHour: [] };
+    bucket.lastSentAt = now;
+    bucket.sentHour = bucket.sentHour.filter((t) => now - t < 60 * 60 * 1000);
+    bucket.sentHour.push(now);
+    rates.set(key, bucket);
+  }
 }
 
 async function supabaseAdminModule() {
   return import("@/lib/supabase-admin");
 }
 
+/** Persistent rate limit (phone + IP). Falls back to memory only when allowed. */
+export async function checkPersistentSendRate(
+  phone: string,
+  ip?: string
+): Promise<{ ok: boolean; retryAfterSec?: number; error?: string }> {
+  const { isSupabaseAdminConfigured, getSupabaseAdmin } =
+    await supabaseAdminModule();
+
+  if (isSupabaseAdminConfigured()) {
+    const sb = getSupabaseAdmin();
+    // Cooldown via last_sent_at on auth_otp_codes
+    const { data: existing } = await sb
+      .from("auth_otp_codes")
+      .select("last_sent_at, attempts, max_attempts")
+      .eq("phone", phone)
+      .maybeSingle();
+    if (existing?.last_sent_at) {
+      const elapsed =
+        Date.now() - new Date(existing.last_sent_at).getTime();
+      if (elapsed < MIN_RESEND_MS) {
+        const retryAfterSec = Math.ceil((MIN_RESEND_MS - elapsed) / 1000);
+        return {
+          ok: false,
+          retryAfterSec,
+          error: `Подождите ${retryAfterSec} сек. перед повторной отправкой`,
+        };
+      }
+    }
+
+    const phoneRate = await sb.rpc("check_auth_otp_rate", {
+      p_bucket: `phone:${phone}`,
+      p_max: MAX_PER_HOUR,
+      p_window_seconds: 3600,
+    });
+    if (!phoneRate.error && phoneRate.data?.ok === false) {
+      return {
+        ok: false,
+        retryAfterSec: phoneRate.data.retry_after_sec || 3600,
+        error: "Слишком много SMS на этот номер. Попробуйте позже.",
+      };
+    }
+
+    if (ip) {
+      const ipRate = await sb.rpc("check_auth_otp_rate", {
+        p_bucket: `ip:${ip}`,
+        p_max: MAX_PER_IP_HOUR,
+        p_window_seconds: 3600,
+      });
+      if (!ipRate.error && ipRate.data?.ok === false) {
+        return {
+          ok: false,
+          retryAfterSec: ipRate.data.retry_after_sec || 3600,
+          error: "Слишком много запросов с этого IP. Попробуйте позже.",
+        };
+      }
+    }
+
+    if (!phoneRate.error) return { ok: true };
+    if (!allowOtpMemoryFallback()) {
+      throw phoneRate.error;
+    }
+  } else if (!allowOtpMemoryFallback()) {
+    throw new Error("OTP persistent store unavailable");
+  }
+
+  const phoneCheck = checkSendRate(phone);
+  if (!phoneCheck.ok) return phoneCheck;
+  if (ip) {
+    const ipCheck = checkIpSendRate(ip);
+    if (!ipCheck.ok) return ipCheck;
+  }
+  return { ok: true };
+}
+
 export async function saveOtp(phone: string, code: string): Promise<OtpRecord> {
+  // Never log the plaintext code.
   const rec: OtpRecord = {
     phone,
     codeHash: hashOtp(phone, code),
@@ -104,24 +201,44 @@ export async function saveOtp(phone: string, code: string): Promise<OtpRecord> {
 
   if (isSupabaseAdminConfigured()) {
     const sb = getSupabaseAdmin();
-    const { error } = await sb.from("auth_otp_codes").upsert(
-      {
-        phone,
-        code_hash: rec.codeHash,
-        expires_at: new Date(rec.expiresAt).toISOString(),
-        attempts: 0,
-        created_at: new Date(rec.createdAt).toISOString(),
-        consumed_at: null,
-      },
-      { onConflict: "phone" }
-    );
+    const { error } = await sb.rpc("upsert_auth_otp", {
+      p_phone: phone,
+      p_code_hash: rec.codeHash,
+      p_expires_at: new Date(rec.expiresAt).toISOString(),
+      p_max_attempts: MAX_ATTEMPTS,
+    });
     if (error) {
-      if (!allowOtpMemoryFallback()) throw error;
-      console.warn(
-        "auth_otp_codes upsert failed, memory fallback:",
-        error.message
+      // Fallback path without RPC
+      const { data: prev } = await sb
+        .from("auth_otp_codes")
+        .select("attempts")
+        .eq("phone", phone)
+        .maybeSingle();
+      const { error: upErr } = await sb.from("auth_otp_codes").upsert(
+        {
+          phone,
+          code_hash: rec.codeHash,
+          expires_at: new Date(rec.expiresAt).toISOString(),
+          attempts: prev?.attempts ?? 0,
+          max_attempts: MAX_ATTEMPTS,
+          last_sent_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "phone" }
       );
-      memoryStore().otps.set(phone, rec);
+      if (upErr) {
+        if (!allowOtpMemoryFallback()) throw upErr;
+        console.warn(
+          "auth_otp_codes upsert failed, memory fallback:",
+          upErr.message
+        );
+        memoryStore().otps.set(phone, rec);
+      }
+    }
+    try {
+      await sb.rpc("cleanup_expired_auth_otp");
+    } catch {
+      /* best-effort */
     }
     return rec;
   }
@@ -146,7 +263,6 @@ export async function verifyOtp(
     const { data, error } = await sb.rpc("consume_auth_otp", {
       p_phone: phone,
       p_code_hash: codeHash,
-      p_max_attempts: MAX_ATTEMPTS,
     });
     if (!error && data && typeof data === "object") {
       const row = data as { ok?: boolean; error?: string };
@@ -154,47 +270,11 @@ export async function verifyOtp(
       return { ok: false, error: row.error || "Неверный код" };
     }
 
-    const { data: row, error: selErr } = await sb
-      .from("auth_otp_codes")
-      .select("code_hash, expires_at, attempts, consumed_at")
-      .eq("phone", phone)
-      .maybeSingle();
-
-    if (!selErr && row && !row.consumed_at) {
-      if (Date.now() > new Date(row.expires_at).getTime()) {
-        return { ok: false, error: "Код истёк. Запросите новый." };
-      }
-      if ((row.attempts ?? 0) >= MAX_ATTEMPTS) {
-        return {
-          ok: false,
-          error: "Слишком много попыток. Запросите новый код.",
-        };
-      }
-      const expected = Buffer.from(String(row.code_hash), "hex");
-      const actual = Buffer.from(codeHash, "hex");
-      const match =
-        expected.length === actual.length &&
-        timingSafeEqual(expected, actual);
-      if (!match) {
-        await sb
-          .from("auth_otp_codes")
-          .update({ attempts: (row.attempts ?? 0) + 1 })
-          .eq("phone", phone);
-        return { ok: false, error: "Неверный код" };
-      }
-      await sb
-        .from("auth_otp_codes")
-        .update({
-          consumed_at: new Date().toISOString(),
-          attempts: (row.attempts ?? 0) + 1,
-        })
-        .eq("phone", phone)
-        .is("consumed_at", null);
-      return { ok: true };
-    }
-
     if (!allowOtpMemoryFallback()) {
-      return { ok: false, error: "Код не найден. Запросите новый." };
+      return {
+        ok: false,
+        error: error?.message || "Код не найден. Запросите новый.",
+      };
     }
   } else if (!allowOtpMemoryFallback()) {
     return { ok: false, error: "OTP persistent store unavailable" };

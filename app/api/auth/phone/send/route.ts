@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { normalizePhone } from "@/lib/phone";
 import { hasMobizonKey, sendMobizonSms } from "@/lib/mobizon";
 import {
-  checkSendRate,
+  checkPersistentSendRate,
   generateOtpCode,
   markSent,
   saveOtp,
@@ -11,9 +11,16 @@ import {
 
 export const runtime = "nodejs";
 
+function clientIp(req: NextRequest): string {
+  const xf = req.headers.get("x-forwarded-for") || "";
+  const real = req.headers.get("x-real-ip") || "";
+  return (xf.split(",")[0] || real || "unknown").trim();
+}
+
 /**
- * Sends a real SMS OTP via Mobizon.kz (own code + Message/SendSmsMessage).
- * Requires MOBIZON_API_KEY in server env. No silent "confirm without SMS" path.
+ * Sends a real SMS OTP via Mobizon.kz.
+ * Rate limits: phone cooldown + hourly phone/IP caps (persistent when Supabase available).
+ * Never logs the OTP code.
  */
 export async function POST(req: NextRequest) {
   try {
@@ -39,7 +46,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const rate = checkSendRate(phone);
+    const ip = clientIp(req);
+    const rate = await checkPersistentSendRate(phone, ip);
     if (!rate.ok) {
       return NextResponse.json(
         {
@@ -69,7 +77,7 @@ export async function POST(req: NextRequest) {
     }
 
     await saveOtp(phone, code);
-    markSent(phone);
+    markSent(phone, ip);
 
     return NextResponse.json({
       ok: true,
