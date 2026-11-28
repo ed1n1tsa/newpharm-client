@@ -9,6 +9,7 @@ Versioned SQL for local review. **Do not apply to Production from the Cloud Agen
 3. `20261128_04_claim_order_1c.sql` — claim/finalize/reconcile/release using `orders.one_c_status` + `sent_to_1c_at` (does not overwrite `orders.status`).
 4. `20261128_05_rls_grants_storage.sql` — RLS/grants/Storage + revoke dangerous RPCs. Storage policies run only when the session owns `storage.objects` or can `SET ROLE` to that owner (hosted SQL editor superuser). Otherwise the migration raises while the old anon write policies still exist.
 5. `20261128_06_checkout_order.sql` — atomic order + items, server price, checkout idempotency key. Checkout does not copy `cart_items.price`.
+6. `20261128_07_partial_catalog_conflicts.sql` — catalog plan applies the non-conflicting rows. A price conflict does not abort the plan. Mass deactivation and stock zeroing are refused before any write. `conflict_count > 0` and a conflicted insert are still refused.
 
 **Removed:** `20261128_01_warehouses_external_id.sql` (duplicate `external_id_1c` column — incompatible with Production).
 
@@ -30,6 +31,7 @@ psql "$DATABASE_URL" -f supabase/migrations/20261128_03_apply_onec_catalog_plan.
 psql "$DATABASE_URL" -f supabase/migrations/20261128_04_claim_order_1c.sql
 psql "$DATABASE_URL" -f supabase/migrations/20261128_05_rls_grants_storage.sql
 psql "$DATABASE_URL" -f supabase/migrations/20261128_06_checkout_order.sql
+psql "$DATABASE_URL" -f supabase/migrations/20261128_07_partial_catalog_conflicts.sql
 psql "$DATABASE_URL" -f scripts/test-rls-matrix.sql
 psql "$DATABASE_URL" -f scripts/test-pg-integration.sql
 ```

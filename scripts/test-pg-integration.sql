@@ -55,6 +55,117 @@ BEGIN
   RAISE NOTICE 'PASS: conflicts fail closed without writes';
 END $$;
 
+-- Mass deactivate, stock zero, and a conflicted insert are refused before any write.
+DO $$
+DECLARE
+  r jsonb;
+  pid uuid;
+  wh uuid;
+  wh_ext text;
+  qty numeric;
+BEGIN
+  INSERT INTO public.products (name, external_id_1c, price, stock, is_active)
+  VALUES ('mass guard', 'LOCAL-MASS-GUARD', 10, 4, true)
+  RETURNING id INTO pid;
+
+  SELECT id, external_id INTO wh, wh_ext
+  FROM public.warehouses
+  WHERE external_id IS NOT NULL
+  LIMIT 1;
+
+  IF wh IS NULL THEN
+    RAISE EXCEPTION 'FAIL: no warehouse for mass-guard test';
+  END IF;
+
+  INSERT INTO public.product_stocks (product_id, warehouse_id, quantity)
+  VALUES (pid, wh, 4);
+
+  r := public.apply_onec_catalog_plan(jsonb_build_object(
+    'plan_id', 'mass-deact',
+    'feed_fingerprint', 'mass-deact',
+    'expected_unique', -1,
+    'strict_freshness', false,
+    'conflict_count', 0,
+    'inserts', jsonb_build_array(jsonb_build_object(
+      'external_id_1c', 'LOCAL-MASS-SHOULD-NOT',
+      'name', 'should not',
+      'price', 1,
+      'stock', 1
+    )),
+    'price_updates', '[]'::jsonb,
+    'stock_header_updates', '[]'::jsonb,
+    'stock_upserts', '[]'::jsonb,
+    'stock_zeros', '[]'::jsonb,
+    'deactivates', jsonb_build_array(jsonb_build_object('id', pid))
+  ));
+  IF (r->>'error') IS DISTINCT FROM 'mass_deactivate_forbidden' THEN
+    RAISE EXCEPTION 'FAIL: mass deactivate got %', r;
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.products WHERE external_id_1c = 'LOCAL-MASS-SHOULD-NOT') THEN
+    RAISE EXCEPTION 'FAIL: deactivate plan inserted a product';
+  END IF;
+  IF (SELECT is_active FROM public.products WHERE id = pid) IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'FAIL: product was deactivated';
+  END IF;
+
+  r := public.apply_onec_catalog_plan(jsonb_build_object(
+    'plan_id', 'mass-zero',
+    'feed_fingerprint', 'mass-zero',
+    'expected_unique', -1,
+    'strict_freshness', false,
+    'conflict_count', 0,
+    'inserts', '[]'::jsonb,
+    'price_updates', '[]'::jsonb,
+    'stock_header_updates', '[]'::jsonb,
+    'stock_upserts', '[]'::jsonb,
+    'stock_zeros', jsonb_build_array(jsonb_build_object(
+      'product_external_id', 'LOCAL-MASS-GUARD',
+      'warehouse_external_id', wh_ext
+    )),
+    'deactivates', '[]'::jsonb
+  ));
+  IF (r->>'error') IS DISTINCT FROM 'mass_stock_zero_forbidden' THEN
+    RAISE EXCEPTION 'FAIL: stock zero got %', r;
+  END IF;
+  SELECT quantity INTO qty FROM public.product_stocks
+  WHERE product_id = pid AND warehouse_id = wh;
+  IF qty IS DISTINCT FROM 4 THEN
+    RAISE EXCEPTION 'FAIL: stock was zeroed %', qty;
+  END IF;
+
+  r := public.apply_onec_catalog_plan(jsonb_build_object(
+    'plan_id', 'conflict-insert',
+    'feed_fingerprint', 'conflict-insert',
+    'expected_unique', -1,
+    'strict_freshness', false,
+    'conflict_count', 0,
+    'inserts', jsonb_build_array(jsonb_build_object(
+      'external_id_1c', 'LOCAL-CONFLICT-INSERT',
+      'name', 'conflict',
+      'price', 1,
+      'stock', 1,
+      'price_conflict', true
+    )),
+    'price_updates', '[]'::jsonb,
+    'stock_header_updates', '[]'::jsonb,
+    'stock_upserts', '[]'::jsonb,
+    'stock_zeros', '[]'::jsonb,
+    'deactivates', '[]'::jsonb
+  ));
+  IF (r->>'error') IS DISTINCT FROM 'conflicted_insert' THEN
+    RAISE EXCEPTION 'FAIL: conflicted insert got %', r;
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.products WHERE external_id_1c = 'LOCAL-CONFLICT-INSERT') THEN
+    RAISE EXCEPTION 'FAIL: conflicted insert wrote a product';
+  END IF;
+
+  DELETE FROM public.product_stocks WHERE product_id = pid;
+  DELETE FROM public.products WHERE id = pid OR external_id_1c IN (
+    'LOCAL-MASS-GUARD', 'LOCAL-MASS-SHOULD-NOT', 'LOCAL-CONFLICT-INSERT'
+  );
+  RAISE NOTICE 'PASS: mass deactivate, stock zero, and conflicted insert refused';
+END $$;
+
 -- Rollback: invalid uuid after a valid insert aborts the whole function transaction.
 DO $$
 DECLARE

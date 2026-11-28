@@ -20,6 +20,7 @@
 3. `supabase/migrations/20261128_04_claim_order_1c.sql`
 4. `supabase/migrations/20261128_05_rls_grants_storage.sql`
 5. `supabase/migrations/20261128_06_checkout_order.sql`
+6. `supabase/migrations/20261128_07_partial_catalog_conflicts.sql` — частичная запись каталога. Конфликт цены одного SKU не останавливает план. Массовая деактивация и обнуление остатков отклоняются функцией до любой записи, даже если выгрузка полная. Включать их отдельным флагом нельзя, пока бизнес-правило не согласовано.
 
 После `05` перезагрузить кэш PostgREST (`NOTIFY pgrst, 'reload schema'`), если новые RPC не видны API.
 

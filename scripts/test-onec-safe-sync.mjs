@@ -2,9 +2,15 @@
  * Automated tests for safe 1C merge/sync rules (no network, no Production).
  * Run: OTP_ALLOW_MEMORY=1 NODE_ENV=test npx tsx scripts/test-onec-safe-sync.mjs
  */
-import { mergeOnecItems, parsePrice, parseStockQty } from "../lib/onec-catalog.ts";
+import {
+  assessUnitCompatibility,
+  mergeOnecItems,
+  parsePrice,
+  parseStockQty,
+} from "../lib/onec-catalog.ts";
 import {
   assessFeedCompleteness,
+  headerStockAfterPlan,
   syncResultToCsv,
 } from "../lib/onec-catalog-sync.ts";
 import { assertOnecWriteAllowed, isOnecWriteSyncEnabled } from "../lib/onec-sync-gate.ts";
@@ -79,6 +85,77 @@ function assert(cond, msg) {
   assert(out.length === 1, "skip missing Id");
   assert(out[0].invalidPriceRows >= 1, "invalid price counted");
   assert(out[0].invalidStockRows >= 1, "negative stock invalid");
+}
+
+{
+  const same = mergeOnecItems([
+    {
+      Id: "U1",
+      Name: "A",
+      Price: 1,
+      Unit: "шт",
+      Склады: [{ Id: "W", Sklad: "A", Ostatok: 2, Unit: "шт" }],
+    },
+    {
+      Id: "U1",
+      Name: "A",
+      Price: 2,
+      Unit: "шт",
+      Склады: [{ Id: "W", Sklad: "A", Ostatok: 2, Unit: "шт" }],
+    },
+  ]);
+  assert(same[0].price === null, "same unit still does not pick a price");
+  assert(same[0].feedUnitConsistent === true && same[0].unit === "шт", "one explicit unit");
+  assert(assessUnitCompatibility(same[0], "шт").compatible === true, "matching stored unit");
+  assert(
+    assessUnitCompatibility(same[0], null).reason === "stored_unit_missing",
+    "missing stored unit is not confirmed"
+  );
+  assert(
+    assessUnitCompatibility(same[0], "уп").reason === "unit_mismatch",
+    "different stored unit is not confirmed"
+  );
+
+  const missing = mergeOnecItems([
+    { Id: "U2", Name: "B", Price: 1, Склады: [{ Id: "W", Ostatok: 1 }] },
+  ]);
+  assert(missing[0].unit === null, "no unit field stays null");
+  assert(
+    assessUnitCompatibility(missing[0], "шт").reason === "feed_unit_missing",
+    "feed without a unit is not confirmed"
+  );
+
+  const disagree = mergeOnecItems([
+    { Id: "U3", Name: "C", Price: 1, Unit: "шт", Склады: [] },
+    { Id: "U3", Name: "C", Price: 9, Unit: "уп", Склады: [] },
+  ]);
+  assert(disagree[0].price === null, "disagreeing units do not pick a price");
+  assert(
+    assessUnitCompatibility(disagree[0], "шт").reason === "feed_units_disagree",
+    "feed units must agree"
+  );
+}
+
+{
+  const kept = headerStockAfterPlan(
+    [
+      { warehouseId: "a", quantity: 10 },
+      { warehouseId: "b", quantity: 3 },
+    ],
+    [
+      { warehouseId: "a", quantity: 4, apply: true },
+      { warehouseId: "b", quantity: 0, apply: false },
+    ]
+  );
+  assert(kept === 7, "header keeps a skipped cell and applies the other");
+  const missing = headerStockAfterPlan(
+    [
+      { warehouseId: "a", quantity: 10 },
+      { warehouseId: "c", quantity: 5 },
+    ],
+    [{ warehouseId: "a", quantity: 10, apply: true }]
+  );
+  assert(missing === 15, "header keeps a cell the feed does not mention");
 }
 
 assert(parsePrice(Infinity) === null, "reject Infinity price");

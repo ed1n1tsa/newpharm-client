@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
+  assessUnitCompatibility,
   detectCategory,
   fetchOnecCatalog,
   parsePrice,
   parseStockQty,
   type NormalizedOnecProduct,
+  type UnitCompatibility,
 } from "@/lib/onec-catalog";
 import {
   completenessRatioThreshold,
@@ -47,7 +49,26 @@ export type StockCellDiff = {
   warehouseName: string;
   before: number | null;
   after: number;
-  kind: "new" | "changed" | "unchanged" | "missing" | "skipped_conflict";
+  kind:
+    | "new"
+    | "changed"
+    | "unchanged"
+    | "missing"
+    | "skipped_conflict"
+    | "skipped_sku";
+};
+
+export type SkippedChange = {
+  reason: string;
+  count: number;
+  detail: string;
+};
+
+export type AppliedPlan = {
+  inserts: number;
+  priceUpdates: number;
+  stockHeaders: number;
+  stockCells: number;
 };
 
 export type SyncCatalogResult = {
@@ -99,6 +120,10 @@ export type SyncCatalogResult = {
   sampleUpdates: string[];
   sampleMissing: string[];
   sampleDeactivates: string[];
+  /** What the correct plan will write. Conflicts are already excluded. */
+  appliedPlan: AppliedPlan;
+  /** Changes left out of the plan, with the reason. */
+  skippedChanges: SkippedChange[];
   error?: string;
   partial?: boolean;
   export?: {
@@ -117,6 +142,8 @@ type ExistingProduct = {
   category?: string | null;
   short_desc?: string | null;
   full_desc?: string | null;
+  /** Not selected: the restored catalog has no unit column. */
+  unit?: string | null;
 };
 
 type WarehouseRow = {
@@ -271,7 +298,76 @@ function emptyResult(dryRun: boolean): SyncCatalogResult {
     sampleUpdates: [],
     sampleMissing: [],
     sampleDeactivates: [],
+    appliedPlan: { inserts: 0, priceUpdates: 0, stockHeaders: 0, stockCells: 0 },
+    skippedChanges: [],
   };
+}
+
+const SKIP_DETAIL: Record<string, string> = {
+  price_conflict_keep_price:
+    "конфликт цены: текущая цена сохранена, min/max/первая цена не выбирается",
+  price_conflict_new:
+    "новый товар с конфликтом цены не вставляется до разрешения конфликта",
+  feed_unit_missing:
+    "единица измерения в выгрузке не указана, весь SKU пропущен",
+  feed_units_disagree:
+    "в выгрузке несколько единиц измерения, весь SKU пропущен",
+  stored_unit_missing:
+    "у товара нет подтверждённой единицы измерения, весь SKU пропущен",
+  unit_mismatch:
+    "единица выгрузки не совпадает с единицей товара, весь SKU пропущен",
+  stock_qty_conflict:
+    "в одной ячейке несколько количеств, ячейка пропущена",
+  mass_deactivate_forbidden:
+    "массовая деактивация запрещена до отдельного согласования бизнес-правил",
+  mass_stock_zero_forbidden:
+    "массовое обнуление остатков запрещено до отдельного согласования бизнес-правил",
+};
+
+function hasPriceConflict(product: NormalizedOnecProduct): boolean {
+  return product.priceConflict || product.priceCandidates.length > 1;
+}
+
+function skip(reason: string, count: number, detail?: string): SkippedChange {
+  return {
+    reason,
+    count,
+    detail: detail || SKIP_DETAIL[reason] || reason,
+  };
+}
+
+/** Quantity scale used by the real assortment (at most 3 decimal places). */
+export function roundQty(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+/**
+ * Header stock after a partial cell plan.
+ * Skipped and missing cells keep the quantity already stored.
+ * A skipped cell with no stored quantity contributes nothing.
+ */
+export function headerStockAfterPlan(
+  existing: { warehouseId: string; quantity: number }[],
+  feed: { warehouseId: string; quantity: number; apply: boolean }[]
+): number {
+  const existingByWh = new Map<string, number>();
+  for (const cell of existing) {
+    existingByWh.set(cell.warehouseId, roundQty(cell.quantity));
+  }
+  const covered = new Set<string>();
+  let milli = 0;
+  for (const cell of feed) {
+    covered.add(cell.warehouseId);
+    if (cell.apply) milli += Math.round(cell.quantity * 1000);
+    else if (existingByWh.has(cell.warehouseId)) {
+      milli += Math.round(existingByWh.get(cell.warehouseId)! * 1000);
+    }
+  }
+  for (const [warehouseId, quantity] of existingByWh) {
+    if (covered.has(warehouseId)) continue;
+    milli += Math.round(quantity * 1000);
+  }
+  return milli / 1000;
 }
 
 export function assessFeedCompleteness(uniqueCount: number): {
@@ -410,22 +506,30 @@ async function syncCatalogFromOnecUnlocked(
       }
     }
 
-    // New products with price conflict: block auto publish (already inactive) + report
-    for (const p of toInsert) {
-      if (p.priceConflict || p.priceCandidates.length > 1) {
-        priceConflicts.push({
-          externalId: p.externalId,
-          name: p.name,
-          supabasePrice: null,
-          candidates: p.priceCandidates,
-        });
-      }
+    const insertable = toInsert.filter((p) => !hasPriceConflict(p));
+    const priceConflictNew = toInsert.filter((p) => hasPriceConflict(p));
+    for (const p of priceConflictNew) {
+      priceConflicts.push({
+        externalId: p.externalId,
+        name: p.name,
+        supabasePrice: null,
+        candidates: p.priceCandidates,
+      });
     }
 
     result.priceConflicts = priceConflicts.slice(0, 500);
     result.priceConflictCount = priceConflicts.length;
     result.priceChangedCount = priceChangedCount;
     result.toUpdatePrice = toUpdatePrice;
+    result.toInsert = insertable.length;
+    result.wouldKeepInactiveNew = insertable.length;
+    const matchedPriceConflicts = matched.filter(({ product }) =>
+      hasPriceConflict(product)
+    ).length;
+    result.skippedChanges.push(
+      skip("price_conflict_keep_price", matchedPriceConflicts)
+    );
+    result.skippedChanges.push(skip("price_conflict_new", priceConflictNew.length));
 
     const stockConflicts: StockConflictRow[] = [];
     for (const p of products) {
@@ -454,6 +558,31 @@ async function syncCatalogFromOnecUnlocked(
       );
     }
 
+    const stocksByProduct = new Map<string, StockRow[]>();
+    for (const s of stocks) {
+      const list = stocksByProduct.get(s.product_id);
+      if (list) list.push(s);
+      else stocksByProduct.set(s.product_id, [s]);
+    }
+
+    const skipEntireSku = new Set<string>(
+      priceConflictNew.map((p) => p.externalId)
+    );
+    const skuSkipCounts = new Map<UnitCompatibility, number>();
+    for (const { product, existing: prev } of matched) {
+      if (!hasPriceConflict(product)) continue;
+      const decision = assessUnitCompatibility(product, prev.unit ?? null);
+      if (decision.compatible) continue;
+      skipEntireSku.add(product.externalId);
+      skuSkipCounts.set(
+        decision.reason,
+        (skuSkipCounts.get(decision.reason) || 0) + 1
+      );
+    }
+    for (const [reason, count] of skuSkipCounts) {
+      result.skippedChanges.push(skip(reason, count));
+    }
+
     const unknownWh = new Set<string>();
     const cellPlan: {
       productId: string;
@@ -469,39 +598,71 @@ async function syncCatalogFromOnecUnlocked(
 
     for (const p of products) {
       const existingProd = byExternal.get(p.externalId);
-      // For dry-run inserts we don't have UUID yet — use placeholder key for header calc only
       const productId = existingProd?.id;
-      let headerSum = 0;
+      const entireSkipped = skipEntireSku.has(p.externalId);
+      const feedCells: {
+        warehouseId: string;
+        quantity: number;
+        apply: boolean;
+      }[] = [];
 
       for (const w of p.warehouses) {
+        const wh = matchWarehouseByExternalId(w.onecWarehouseId, warehouses);
         if (w.conflict) {
           cellPlan.push({
             productId: productId || "",
             externalId: p.externalId,
-            warehouseId: "",
+            warehouseId: wh?.id || "",
             warehouseName: w.name,
             qty: 0,
             kind: "skipped_conflict",
-            before: null,
+            before:
+              productId && wh && stockIndex.has(`${productId}::${wh.id}`)
+                ? stockIndex.get(`${productId}::${wh.id}`)!
+                : null,
           });
+          if (productId && wh) {
+            plannedKeys.add(`${productId}::${wh.id}`);
+            feedCells.push({
+              warehouseId: wh.id,
+              quantity: 0,
+              apply: false,
+            });
+          }
           continue;
         }
-        const wh = matchWarehouseByExternalId(w.onecWarehouseId, warehouses);
         if (!wh) {
           unknownWh.add(
             `${w.onecWarehouseId || "∅"}:${w.name || "без имени"}`
           );
           continue;
         }
+        const qty = roundQty(w.quantity);
+        if (entireSkipped) {
+          const before =
+            productId && stockIndex.has(`${productId}::${wh.id}`)
+              ? stockIndex.get(`${productId}::${wh.id}`)!
+              : null;
+          if (productId) plannedKeys.add(`${productId}::${wh.id}`);
+          cellPlan.push({
+            productId: productId || "",
+            externalId: p.externalId,
+            warehouseId: wh.id,
+            warehouseName: wh.name,
+            qty,
+            kind: "skipped_sku",
+            before,
+          });
+          continue;
+        }
         if (!productId) {
-          // new product — will insert stocks after product insert on write
-          headerSum += w.quantity;
+          feedCells.push({ warehouseId: wh.id, quantity: qty, apply: true });
           cellPlan.push({
             productId: "",
             externalId: p.externalId,
             warehouseId: wh.id,
             warehouseName: wh.name,
-            qty: w.quantity,
+            qty,
             kind: "new",
             before: null,
           });
@@ -512,29 +673,44 @@ async function syncCatalogFromOnecUnlocked(
         const before = stockIndex.has(key) ? stockIndex.get(key)! : null;
         let kind: StockCellDiff["kind"] = "unchanged";
         if (before === null) kind = "new";
-        else if (before !== w.quantity) kind = "changed";
-        headerSum += w.quantity;
+        else if (roundQty(before) !== qty) kind = "changed";
+        feedCells.push({ warehouseId: wh.id, quantity: qty, apply: true });
         cellPlan.push({
           productId,
           externalId: p.externalId,
           warehouseId: wh.id,
           warehouseName: wh.name,
-          qty: w.quantity,
+          qty,
           kind,
           before,
         });
       }
-      if (productId) productHeaderStock.set(productId, headerSum);
-      else productHeaderStock.set(`new:${p.externalId}`, headerSum);
+
+      if (entireSkipped) continue;
+      if (productId) {
+        const existingCells = (stocksByProduct.get(productId) || []).map(
+          (s) => ({
+            warehouseId: s.warehouse_id,
+            quantity: Number(s.quantity) || 0,
+          })
+        );
+        productHeaderStock.set(
+          productId,
+          headerStockAfterPlan(existingCells, feedCells)
+        );
+      } else if (!hasPriceConflict(p)) {
+        productHeaderStock.set(
+          `new:${p.externalId}`,
+          headerStockAfterPlan([], feedCells)
+        );
+      }
     }
 
-    // Missing cells for matched products present in feed (only if feed complete meaningful)
     for (const { existing: prev } of matched) {
-      for (const s of stocks) {
-        if (s.product_id !== prev.id) continue;
+      for (const s of stocksByProduct.get(prev.id) || []) {
         const key = `${s.product_id}::${s.warehouse_id}`;
         if (plannedKeys.has(key)) continue;
-        if ((Number(s.quantity) || 0) <= 0) continue;
+        if (roundQty(Number(s.quantity) || 0) <= 0) continue;
         const wh = warehouses.find((w) => w.id === s.warehouse_id);
         cellPlan.push({
           productId: prev.id,
@@ -576,13 +752,13 @@ async function syncCatalogFromOnecUnlocked(
     // products.stock vs sum(product_stocks) drift for matched
     const driftSample: string[] = [];
     let driftCount = 0;
-    let toUpdateStockHeader = 0;
     for (const { existing: prev } of matched) {
-      let cellSum = 0;
-      for (const s of stocks) {
-        if (s.product_id === prev.id) cellSum += Number(s.quantity) || 0;
+      let cellMilli = 0;
+      for (const s of stocksByProduct.get(prev.id) || []) {
+        cellMilli += Math.round((Number(s.quantity) || 0) * 1000);
       }
-      const header = parseStockQty(prev.stock) ?? 0;
+      const cellSum = cellMilli / 1000;
+      const header = roundQty(parseStockQty(prev.stock) ?? 0);
       if (header !== cellSum) {
         driftCount += 1;
         if (driftSample.length < 40) {
@@ -591,69 +767,115 @@ async function syncCatalogFromOnecUnlocked(
           );
         }
       }
-      const planned = productHeaderStock.get(prev.id);
-      if (planned != null && planned !== header) toUpdateStockHeader += 1;
     }
     result.stockDriftCount = driftCount;
     result.stockDriftSample = driftSample;
-    result.toUpdateStockHeader = toUpdateStockHeader;
 
-    // Deactivate plan — only if explicitly requested AND feed complete
-    let toDeactivate = deactivateMissing
-      ? missingInFeed.filter((r) => r.is_active !== false)
-      : [];
-    if (deactivateMissing && !result.feedComplete) {
-      result.deactivateBlocked = true;
-      result.blockReasons.push(
-        "Массовая деактивация запрещена: полнота выгрузки не подтверждена"
-      );
-      toDeactivate = [];
+    const whById = new Map(warehouses.map((w) => [w.id, w]));
+    const priceUpdates: { id: string; price: number }[] = [];
+    const stockHeaderUpdates: { id: string; stock: number }[] = [];
+    for (const { product: p, existing: prev } of matched) {
+      if (skipEntireSku.has(p.externalId) || hasPriceConflict(p)) continue;
+      if (p.price !== null && parsePrice(prev.price) !== p.price) {
+        priceUpdates.push({ id: prev.id, price: p.price });
+      }
+      const planned = productHeaderStock.get(prev.id);
+      const current = roundQty(parseStockQty(prev.stock) ?? 0);
+      if (planned != null && roundQty(planned) !== current) {
+        stockHeaderUpdates.push({ id: prev.id, stock: roundQty(planned) });
+      }
     }
-    result.toDeactivate = toDeactivate.length;
+    result.toUpdatePrice = priceUpdates.length;
+    result.toUpdateStockHeader = stockHeaderUpdates.length;
 
-    if (allowStockZero && !result.feedComplete) {
-      result.stockZeroBlocked = true;
-      result.blockReasons.push(
-        "Обнуление отсутствующих остатков запрещено: полнота выгрузки не подтверждена"
-      );
+    const stockUpserts: {
+      product_external_id: string;
+      warehouse_external_id: string;
+      quantity: number;
+    }[] = [];
+    if (syncWarehouseStocks) {
+      for (const c of cellPlan) {
+        if (c.kind !== "new" && c.kind !== "changed") continue;
+        const wh = whById.get(c.warehouseId);
+        const whExt = wh?.external_id ? String(wh.external_id).trim() : "";
+        if (!whExt || !c.externalId) continue;
+        stockUpserts.push({
+          product_external_id: c.externalId,
+          warehouse_external_id: whExt,
+          quantity: c.qty,
+        });
+      }
     }
 
-    result.sampleInserts = toInsert
+    const deactivateCandidates = missingInFeed.filter(
+      (r) => r.is_active !== false
+    );
+    result.deactivateBlocked = true;
+    result.stockZeroBlocked = true;
+    result.toDeactivate = 0;
+    result.skippedChanges.push(
+      skip(
+        "mass_deactivate_forbidden",
+        deactivateMissing ? deactivateCandidates.length : 0,
+        `кандидатов ${deactivateCandidates.length}; записано 0; ${SKIP_DETAIL.mass_deactivate_forbidden}`
+      )
+    );
+    result.skippedChanges.push(
+      skip(
+        "mass_stock_zero_forbidden",
+        allowStockZero ? result.stockCellsMissing : 0,
+        `кандидатов ${result.stockCellsMissing}; записано 0; ${SKIP_DETAIL.mass_stock_zero_forbidden}`
+      )
+    );
+    const skippedConflictCells = cellPlan.filter(
+      (c) => c.kind === "skipped_conflict"
+    ).length;
+    result.skippedChanges.push(skip("stock_qty_conflict", skippedConflictCells));
+    if (deactivateMissing) {
+      result.blockReasons.push(SKIP_DETAIL.mass_deactivate_forbidden);
+    }
+    if (allowStockZero) {
+      result.blockReasons.push(SKIP_DETAIL.mass_stock_zero_forbidden);
+    }
+
+    result.appliedPlan = {
+      inserts: insertable.length,
+      priceUpdates: priceUpdates.length,
+      stockHeaders: stockHeaderUpdates.length,
+      stockCells: stockUpserts.length,
+    };
+
+    result.sampleInserts = insertable
       .slice(0, 12)
       .map((p) => `${p.externalId} · ${p.name} (is_active=false)`);
     result.sampleUpdates = sampleUpdates;
     result.sampleMissing = missingInFeed
       .slice(0, 12)
       .map((r) => String(r.external_id_1c));
-    result.sampleDeactivates = toDeactivate
-      .slice(0, 12)
-      .map((r) => String(r.external_id_1c));
+    result.sampleDeactivates = [];
 
     result.proposedChanges = [
-      `insert_inactive=${toInsert.length}`,
-      `update_price=${toUpdatePrice} (conflicts_skipped=${priceConflicts.length})`,
-      `update_stock_header=${toUpdateStockHeader}`,
-      `stock_cells_upsert=${result.stockCellsNew + result.stockCellsChanged}`,
+      `applied_insert_inactive=${result.appliedPlan.inserts}`,
+      `applied_price=${result.appliedPlan.priceUpdates}`,
+      `applied_stock_header=${result.appliedPlan.stockHeaders}`,
+      `applied_stock_cells=${result.appliedPlan.stockCells}`,
       `stock_cells_missing_report=${result.stockCellsMissing}`,
-      `stock_zero=${
-        allowStockZero && result.feedComplete && !result.stockZeroBlocked
-          ? result.stockCellsMissing
-          : 0
-      }`,
-      `deactivate=${toDeactivate.length}`,
+      `stock_zero=0`,
+      `deactivate=0`,
       `name/photo/desc/category/is_active_existing=preserved`,
-      `rpc=${callStocksRpc ? "requested" : "off"}`,
+      `rpc=${callStocksRpc ? "blocked" : "off"}`,
+      ...result.skippedChanges.map(
+        (s) => `skipped ${s.reason}=${s.count} (${s.detail})`
+      ),
     ];
 
     result.ok = true;
-    result.stocksRpc = dryRun ? "dry_run" : callStocksRpc ? "skipped" : "skipped";
+    result.stocksRpc = dryRun ? "dry_run" : "skipped";
 
     if (dryRun || !allowSideEffects) {
-      // Absolutely no writes: Storage, queue, RPC, products, stocks
       return result;
     }
 
-    // ——— WRITE PATH: single atomic RPC (xact advisory lock inside) ———
     if (callStocksRpc) {
       result.stocksRpc = "blocked";
       result.stocksRpcError =
@@ -661,92 +883,30 @@ async function syncCatalogFromOnecUnlocked(
       result.blockReasons.push(result.stocksRpcError);
     }
 
-    const conflictCount =
-      result.priceConflictCount + result.stockConflictCount;
-    if (conflictCount > 0) {
-      result.ok = false;
-      result.error = `unresolved_conflicts=${conflictCount}`;
-      result.blockReasons.push(result.error);
-      return result;
-    }
-
-    const whById = new Map(warehouses.map((w) => [w.id, w]));
-    const priceUpdates: { id: string; price: number }[] = [];
-    const stockHeaderUpdates: { id: string; stock: number }[] = [];
-
-    for (const { product: p, existing: prev } of matched) {
-      if (
-        !p.priceConflict &&
-        p.price !== null &&
-        parsePrice(prev.price) !== p.price
-      ) {
-        priceUpdates.push({ id: prev.id, price: p.price });
-      }
-      const header = productHeaderStock.get(prev.id);
-      if (header != null && parseStockQty(prev.stock) !== header) {
-        stockHeaderUpdates.push({ id: prev.id, stock: header });
-      }
-    }
-
-    const stockUpserts: {
-      product_external_id: string;
-      warehouse_external_id: string;
-      quantity: number;
-    }[] = [];
-    const stockZeros: {
-      product_external_id: string;
-      warehouse_external_id: string;
-    }[] = [];
-
-    if (syncWarehouseStocks) {
-      for (const c of cellPlan) {
-        if (c.kind === "skipped_conflict") continue;
-        const wh = whById.get(c.warehouseId);
-        const whExt = wh?.external_id ? String(wh.external_id).trim() : "";
-        if (!whExt || !c.externalId) continue;
-        if (c.kind === "new" || c.kind === "changed") {
-          stockUpserts.push({
-            product_external_id: c.externalId,
-            warehouse_external_id: whExt,
-            quantity: c.qty,
-          });
-        } else if (
-          c.kind === "missing" &&
-          allowStockZero &&
-          result.feedComplete &&
-          !result.stockZeroBlocked
-        ) {
-          stockZeros.push({
-            product_external_id: c.externalId,
-            warehouse_external_id: whExt,
-          });
-        }
-      }
-    }
-
     const plan = {
       plan_id: randomUUID(),
       feed_fingerprint: feedFingerprint(products.map((p) => p.externalId)),
       expected_unique: result.supabaseWithExternalId,
       strict_freshness: true,
-      conflict_count: conflictCount,
-      inserts: toInsert.map((p) => ({
+      conflict_count: 0,
+      inserts: insertable.map((p) => ({
         external_id_1c: p.externalId,
         name: p.name,
         category: detectCategory(p.name),
-        price: p.priceConflict || p.price === null ? 0 : p.price,
-        stock: productHeaderStock.get(`new:${p.externalId}`) ?? p.stock,
+        price: p.price === null ? 0 : p.price,
+        stock: productHeaderStock.get(`new:${p.externalId}`) ?? roundQty(p.stock),
         image_url: PLACEHOLDER_IMAGE,
+        price_conflict: false,
       })),
       price_updates: priceUpdates,
       stock_header_updates: stockHeaderUpdates,
       stock_upserts: stockUpserts,
-      stock_zeros: stockZeros,
-      deactivates:
-        deactivateMissing && result.feedComplete
-          ? toDeactivate.map((r) => ({ id: r.id }))
-          : [],
+      stock_zeros: [] as never[],
+      deactivates: [] as never[],
     };
+    if (plan.stock_zeros.length > 0 || plan.deactivates.length > 0) {
+      throw new Error("mass change leaked into the catalog plan");
+    }
 
     const { data: applyResult, error: applyErr } = await sb.rpc(
       "apply_onec_catalog_plan",
@@ -821,6 +981,15 @@ export function syncResultToCsv(result: SyncCatalogResult): string {
     );
   }
   for (const w of result.unknownWarehouses) add("unknown_warehouse", "wh", w);
+  for (const s of result.skippedChanges || []) {
+    add("skipped", s.reason, `${s.count}|${s.detail}`);
+  }
+  if (result.appliedPlan) {
+    add("applied", "inserts", result.appliedPlan.inserts);
+    add("applied", "priceUpdates", result.appliedPlan.priceUpdates);
+    add("applied", "stockHeaders", result.appliedPlan.stockHeaders);
+    add("applied", "stockCells", result.appliedPlan.stockCells);
+  }
   for (const p of result.proposedChanges) add("proposed", "change", p);
   return lines.join("\n");
 }

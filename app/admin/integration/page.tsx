@@ -43,6 +43,13 @@ type SyncResult = {
     candidates: number[]
   }[]
   proposedChanges?: string[]
+  skippedChanges?: { reason: string; count: number; detail: string }[]
+  appliedPlan?: {
+    inserts: number
+    priceUpdates: number
+    stockHeaders: number
+    stockCells: number
+  }
   sampleInserts?: string[]
   sampleMissing?: string[]
   error?: string
@@ -72,6 +79,14 @@ export default function IntegrationPage() {
       `Unknown warehouses: ${(r.unknownWarehouses || []).length}`,
       `Would deactivate: ${r.toDeactivate ?? 0}`,
     ]
+    if (r.appliedPlan) {
+      lines.push(
+        `Plan: insert ${r.appliedPlan.inserts} · price ${r.appliedPlan.priceUpdates} · stock header ${r.appliedPlan.stockHeaders} · stock cells ${r.appliedPlan.stockCells}`
+      )
+    }
+    for (const s of r.skippedChanges || []) {
+      if (s.count > 0) lines.push(`Skipped ${s.reason}: ${s.count} — ${s.detail}`)
+    }
     for (const b of r.blockReasons || []) lines.push(`⛔ ${b}`)
     if (r.deactivateBlocked) lines.push('⛔ Деактивация заблокирована')
     if (r.stockZeroBlocked) lines.push('⛔ Stock zero заблокирован')

@@ -31,6 +31,15 @@ export type NormalizedOnecProduct = {
   price: number | null;
   priceCandidates: number[];
   priceConflict: boolean;
+  /**
+   * Explicit unit from the feed when every row names the same one.
+   * Null when the feed does not say, or the rows disagree.
+   * Never inferred from the price or the quantity.
+   */
+  unit: string | null;
+  unitCandidates: string[];
+  /** True only when every source row carries the same non-empty unit. */
+  feedUnitConsistent: boolean;
   /** Sum of non-conflict warehouse quantities only. */
   stock: number;
   warehouses: NormalizedWarehouseQty[];
@@ -39,6 +48,57 @@ export type NormalizedOnecProduct = {
   invalidPriceRows: number;
   invalidStockRows: number;
 };
+
+const UNIT_KEYS = [
+  "Unit",
+  "unit",
+  "ЕдИзм",
+  "ЕдиницаИзмерения",
+  "Единица",
+  "UOM",
+  "Ед",
+];
+
+/** Read an explicit unit field. Missing or blank is null, not a guessed unit. */
+export function readExplicitUnit(row: object | null | undefined): string | null {
+  if (!row || typeof row !== "object") return null;
+  const rec = row as Record<string, unknown>;
+  for (const key of UNIT_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(rec, key)) continue;
+    const value = String(rec[key] ?? "").trim();
+    if (value) return value;
+  }
+  return null;
+}
+
+export type UnitCompatibility =
+  | "confirmed"
+  | "feed_unit_missing"
+  | "feed_units_disagree"
+  | "stored_unit_missing"
+  | "unit_mismatch";
+
+/**
+ * Stocks of a price-conflicted SKU are usable only when the feed and the
+ * stored product name the same unit. Anything else is not confirmed.
+ */
+export function assessUnitCompatibility(
+  product: Pick<NormalizedOnecProduct, "unit" | "unitCandidates" | "feedUnitConsistent">,
+  existingUnit: string | null | undefined
+): { compatible: boolean; reason: UnitCompatibility } {
+  if (product.unitCandidates.length > 1) {
+    return { compatible: false, reason: "feed_units_disagree" };
+  }
+  if (!product.feedUnitConsistent || !product.unit) {
+    return { compatible: false, reason: "feed_unit_missing" };
+  }
+  const stored = String(existingUnit ?? "").trim();
+  if (!stored) return { compatible: false, reason: "stored_unit_missing" };
+  if (stored.toLocaleLowerCase("ru") !== product.unit.toLocaleLowerCase("ru")) {
+    return { compatible: false, reason: "unit_mismatch" };
+  }
+  return { compatible: true, reason: "confirmed" };
+}
 
 export function basicAuthHeader(user: string, pass: string) {
   return `Basic ${Buffer.from(`${user}:${pass}`).toString("base64")}`;
@@ -110,6 +170,22 @@ type WhAcc = {
   quantities: number[];
 };
 
+function rowUnit(item: OnecRawItem): { missing: boolean; units: string[] } {
+  const found: string[] = [];
+  const own = readExplicitUnit(item);
+  if (own) found.push(own);
+  const rows = Array.isArray(item.Склады) ? item.Склады : [];
+  let lineMissing = false;
+  for (const w of rows) {
+    const unit = readExplicitUnit(w);
+    if (unit) found.push(unit);
+    else lineMissing = true;
+  }
+  const units = Array.from(new Set(found));
+  if (units.length > 0 && lineMissing) return { missing: true, units };
+  return { missing: units.length === 0, units };
+}
+
 /**
  * Merge duplicate 1C rows for the same Id.
  * - Prices: collect candidates; conflict if >1 unique valid price (no max/min/last).
@@ -125,6 +201,9 @@ export function mergeOnecItems(items: OnecRawItem[]): NormalizedOnecProduct[] {
       duplicateRows: number;
       invalidPriceRows: number;
       invalidStockRows: number;
+      unitValues: string[];
+      missingUnitRows: number;
+      unitDisagree: boolean;
     }
   >();
 
@@ -145,6 +224,9 @@ export function mergeOnecItems(items: OnecRawItem[]): NormalizedOnecProduct[] {
         duplicateRows: 0,
         invalidPriceRows: 0,
         invalidStockRows: 0,
+        unitValues: [],
+        missingUnitRows: 0,
+        unitDisagree: false,
       };
       byId.set(externalId, entry);
     } else {
@@ -154,6 +236,13 @@ export function mergeOnecItems(items: OnecRawItem[]): NormalizedOnecProduct[] {
 
     if (price === null) entry.invalidPriceRows += 1;
     else entry.prices.push(price);
+
+    const unit = rowUnit(item);
+    if (unit.missing) entry.missingUnitRows += 1;
+    if (unit.units.length > 1) entry.unitDisagree = true;
+    for (const value of unit.units) {
+      if (!entry.unitValues.includes(value)) entry.unitValues.push(value);
+    }
 
     for (const w of rows) {
       const key = warehouseKey(w);
@@ -181,6 +270,11 @@ export function mergeOnecItems(items: OnecRawItem[]): NormalizedOnecProduct[] {
     const priceConflict = uniquePrices.length > 1;
     const price =
       uniquePrices.length === 1 ? uniquePrices[0] : null;
+    const unitCandidates = entry.unitValues.slice();
+    const feedUnitConsistent =
+      !entry.unitDisagree &&
+      entry.missingUnitRows === 0 &&
+      unitCandidates.length === 1;
 
     const warehouses: NormalizedWarehouseQty[] = [];
     let stockConflicts = 0;
@@ -205,6 +299,9 @@ export function mergeOnecItems(items: OnecRawItem[]): NormalizedOnecProduct[] {
       price,
       priceCandidates: uniquePrices,
       priceConflict,
+      unit: feedUnitConsistent ? unitCandidates[0] : null,
+      unitCandidates,
+      feedUnitConsistent,
       stock,
       warehouses,
       stockConflicts,
@@ -314,6 +411,20 @@ export async function fetchOnecCatalog(opts?: {
       missingIdCount,
     };
   };
+
+  const localFile = process.env.ONEC_CATALOG_FILE?.trim();
+  if (localFile) {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(localFile)) {
+      throw new Error("ONEC_CATALOG_FILE должен быть локальным файлом, не URL");
+    }
+    const fs = await import("node:fs/promises");
+    const text = await fs.readFile(localFile, "utf8");
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed)) {
+      throw new Error("ONEC_CATALOG_FILE должен содержать JSON-массив");
+    }
+    return finalize(parsed as OnecRawItem[]);
+  }
 
   if (mock) {
     return finalize(await loadMockCatalog());
