@@ -41,7 +41,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const check = verifyOtp(phone, token);
+    const check = await verifyOtp(phone, token);
     if (!check.ok) {
       return NextResponse.json(
         { ok: false, error: check.error || "Неверный код" },
@@ -54,16 +54,31 @@ export async function POST(req: NextRequest) {
       fullName || undefined
     );
 
-    await supabaseAdmin.from("profiles").upsert(
-      {
+    // Never escalate role: only set role=client on insert; preserve existing role on update
+    const { data: existingProfile } = await supabaseAdmin
+      .from("profiles")
+      .select("id, role")
+      .eq("id", userId)
+      .maybeSingle();
+
+    if (!existingProfile) {
+      await supabaseAdmin.from("profiles").insert({
         id: userId,
         phone,
         role: "client",
         email: phoneEmail(phone),
         full_name: fullName || null,
-      },
-      { onConflict: "id" }
-    );
+      });
+    } else {
+      await supabaseAdmin
+        .from("profiles")
+        .update({
+          phone,
+          email: phoneEmail(phone),
+          full_name: fullName || null,
+        })
+        .eq("id", userId);
+    }
 
     const link = await supabaseAdmin.auth.admin.generateLink({
       type: "magiclink",

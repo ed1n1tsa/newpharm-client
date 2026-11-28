@@ -1,21 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import {
-  getSupabaseAdmin,
-  isSupabaseAdminConfigured,
-} from "@/lib/supabase-admin";
-import { fetchOnecCatalog } from "@/lib/onec-catalog";
 import { authorizeOnecSync } from "@/lib/onec-sync-auth";
-import { requireCmsAdmin } from "@/lib/cms-auth";
+import { assertOnecWriteAllowed } from "@/lib/onec-sync-gate";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 300;
 
-function syncEnabled(): boolean {
-  const v = process.env.ONEC_SYNC_ENABLED?.trim().toLowerCase();
-  return v === "1" || v === "true" || v === "yes";
-}
-
+/**
+ * Legacy stocks RPC path — write blocked unless ONEC_SYNC_ENABLED=1.
+ * Prefer /api/1c/sync-catalog for safe per-cell updates.
+ */
 export async function GET(req: NextRequest) {
   const auth = await authorizeOnecSync(req);
   if (!auth.ok) {
@@ -25,41 +18,34 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  if (!isSupabaseAdminConfigured()) {
-    return NextResponse.json(
-      { success: false, error: "Supabase admin не настроен" },
-      { status: 503 }
-    );
-  }
+  const dryRun =
+    req.nextUrl.searchParams.get("dry_run") === "1" ||
+    req.nextUrl.searchParams.get("dryRun") === "true";
 
-  const isCms = await requireCmsAdmin().catch(() => false);
-  if (!isCms && !syncEnabled()) {
-    return NextResponse.json(
-      {
-        success: false,
-        error: "Автосинхронизация остатков выключена (ONEC_SYNC_ENABLED)",
-      },
-      { status: 403 }
-    );
-  }
-
-  try {
-    const { rawCount, raw } = await fetchOnecCatalog();
-    const { error } = await getSupabaseAdmin().rpc("update_stocks_from_1c", {
-      json_data: raw,
-    });
-    if (error) throw error;
-
+  if (dryRun) {
     return NextResponse.json({
       success: true,
-      message: `Обновление остатков завершено (${rawCount} позиций из 1С).`,
-      count: rawCount,
+      dryRun: true,
+      message:
+        "Dry-run: используйте /api/1c/sync-catalog?dry_run=1 для полного отчёта. Этот legacy RPC путь не пишет данные в dry-run.",
     });
-  } catch (err: any) {
-    console.error("update-stocks:", err?.message || err);
+  }
+
+  const gate = assertOnecWriteAllowed();
+  if (!gate.ok) {
     return NextResponse.json(
-      { success: false, error: err?.message || String(err) },
-      { status: 500 }
+      { success: false, error: gate.error },
+      { status: gate.status }
     );
   }
+
+  return NextResponse.json(
+    {
+      success: false,
+      error:
+        "Legacy /api/1c/update-stocks отключён. Используйте /api/1c/sync-catalog при ONEC_SYNC_ENABLED=1.",
+      deprecated: true,
+    },
+    { status: 410 }
+  );
 }

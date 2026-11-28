@@ -1,12 +1,12 @@
 /**
  * Safe 1C catalog helpers: fetch, dedupe, normalize.
- * Price/stock rules for duplicate Ids: max price, sum stock, merge warehouses.
+ * Conflicts are reported — never auto-pick max/min/last price or sum stocks.
  */
 
 export type OnecWarehouseStock = {
   Id?: string;
   Sklad?: string;
-  Ostatok?: number;
+  Ostatok?: number | string;
 };
 
 export type OnecRawItem = {
@@ -20,15 +20,24 @@ export type NormalizedWarehouseQty = {
   onecWarehouseId: string | null;
   name: string;
   quantity: number;
+  conflict: boolean;
+  quantityCandidates: number[];
 };
 
 export type NormalizedOnecProduct = {
   externalId: string;
   name: string;
-  price: number;
+  /** Resolved price when unambiguous; null on conflict or invalid. */
+  price: number | null;
+  priceCandidates: number[];
+  priceConflict: boolean;
+  /** Sum of non-conflict warehouse quantities only. */
   stock: number;
   warehouses: NormalizedWarehouseQty[];
+  stockConflicts: number;
   duplicateRows: number;
+  invalidPriceRows: number;
+  invalidStockRows: number;
 };
 
 export function basicAuthHeader(user: string, pass: string) {
@@ -73,21 +82,49 @@ export function detectCategory(name: string): string {
   return "Прочее";
 }
 
+/** Finite number, not NaN/Infinity. Prices must be >= 0. */
+export function parsePrice(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const n = typeof value === "number" ? value : Number(String(value).replace(",", "."));
+  if (!Number.isFinite(n) || n < 0) return null;
+  return n;
+}
+
+/** Finite number >= 0 for stock quantities. */
+export function parseStockQty(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const n = typeof value === "number" ? value : Number(String(value).replace(",", "."));
+  if (!Number.isFinite(n) || n < 0) return null;
+  return n;
+}
+
 function warehouseKey(w: OnecWarehouseStock): string {
   const id = String(w.Id ?? "").trim();
   const name = String(w.Sklad ?? "").trim();
   return id || name || "_unknown";
 }
 
-/** Merge duplicate 1C rows for the same Id: max price, sum stocks, merge warehouses. */
+type WhAcc = {
+  onecWarehouseId: string | null;
+  name: string;
+  quantities: number[];
+};
+
+/**
+ * Merge duplicate 1C rows for the same Id.
+ * - Prices: collect candidates; conflict if >1 unique valid price (no max/min/last).
+ * - Warehouse qty: same key with differing qty → conflict (no sum).
+ */
 export function mergeOnecItems(items: OnecRawItem[]): NormalizedOnecProduct[] {
   const byId = new Map<
     string,
     {
       name: string;
-      price: number;
-      warehouses: Map<string, NormalizedWarehouseQty>;
+      prices: number[];
+      warehouses: Map<string, WhAcc>;
       duplicateRows: number;
+      invalidPriceRows: number;
+      invalidStockRows: number;
     }
   >();
 
@@ -96,51 +133,84 @@ export function mergeOnecItems(items: OnecRawItem[]): NormalizedOnecProduct[] {
     if (!externalId) continue;
 
     const name = String(item.Name ?? "").trim() || "Без названия";
-    const price = Number(item.Price ?? 0) || 0;
+    const price = parsePrice(item.Price);
     const rows = Array.isArray(item.Склады) ? item.Склады : [];
 
     let entry = byId.get(externalId);
     if (!entry) {
       entry = {
         name,
-        price,
+        prices: [],
         warehouses: new Map(),
         duplicateRows: 0,
+        invalidPriceRows: 0,
+        invalidStockRows: 0,
       };
       byId.set(externalId, entry);
     } else {
       entry.duplicateRows += 1;
       if (name && name !== "Без названия") entry.name = name;
-      if (price > entry.price) entry.price = price;
     }
+
+    if (price === null) entry.invalidPriceRows += 1;
+    else entry.prices.push(price);
 
     for (const w of rows) {
       const key = warehouseKey(w);
-      const qty = Number(w.Ostatok ?? 0) || 0;
-      const prev = entry.warehouses.get(key);
-      if (prev) {
-        prev.quantity += qty;
-      } else {
-        entry.warehouses.set(key, {
-          onecWarehouseId: w.Id != null ? String(w.Id) : null,
-          name: String(w.Sklad ?? "").trim() || key,
-          quantity: qty,
-        });
+      const qty = parseStockQty(w.Ostatok);
+      if (qty === null) {
+        entry.invalidStockRows += 1;
+        continue;
       }
+      let acc = entry.warehouses.get(key);
+      if (!acc) {
+        acc = {
+          onecWarehouseId: w.Id != null ? String(w.Id).trim() || null : null,
+          name: String(w.Sklad ?? "").trim() || key,
+          quantities: [],
+        };
+        entry.warehouses.set(key, acc);
+      }
+      acc.quantities.push(qty);
     }
   }
 
   const out: NormalizedOnecProduct[] = [];
   for (const [externalId, entry] of byId) {
-    const warehouses = Array.from(entry.warehouses.values());
-    const stock = warehouses.reduce((sum, w) => sum + w.quantity, 0);
+    const uniquePrices = Array.from(new Set(entry.prices));
+    const priceConflict = uniquePrices.length > 1;
+    const price =
+      uniquePrices.length === 1 ? uniquePrices[0] : null;
+
+    const warehouses: NormalizedWarehouseQty[] = [];
+    let stockConflicts = 0;
+    let stock = 0;
+    for (const acc of entry.warehouses.values()) {
+      const uniqueQty = Array.from(new Set(acc.quantities));
+      const conflict = uniqueQty.length > 1;
+      if (conflict) stockConflicts += 1;
+      else stock += uniqueQty[0] ?? 0;
+      warehouses.push({
+        onecWarehouseId: acc.onecWarehouseId,
+        name: acc.name,
+        quantity: conflict ? NaN : (uniqueQty[0] ?? 0),
+        conflict,
+        quantityCandidates: uniqueQty,
+      });
+    }
+
     out.push({
       externalId,
       name: entry.name,
-      price: entry.price,
+      price,
+      priceCandidates: uniquePrices,
+      priceConflict,
       stock,
       warehouses,
+      stockConflicts,
       duplicateRows: entry.duplicateRows,
+      invalidPriceRows: entry.invalidPriceRows,
+      invalidStockRows: entry.invalidStockRows,
     });
   }
   return out;
@@ -148,7 +218,6 @@ export function mergeOnecItems(items: OnecRawItem[]): NormalizedOnecProduct[] {
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
-/** HTTPS GET with optional rejectUnauthorized scoped to this request only. */
 function httpsGetJson(
   url: string,
   headers: Record<string, string>,
@@ -171,7 +240,9 @@ function httpsGetJson(
           },
           (res) => {
             const chunks: Buffer[] = [];
-            res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+            res.on("data", (c) =>
+              chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+            );
             res.on("end", () =>
               resolve({
                 status: res.statusCode || 0,
@@ -200,7 +271,6 @@ async function loadMockCatalog(): Promise<OnecRawItem[]> {
   if (!Array.isArray(parsed)) {
     throw new Error("fixtures/onec_sample.json должен быть массивом");
   }
-  // Normalize fixture shape (Warehouse/Stock) → live API shape (Склады)
   return parsed.map((row: any) => ({
     Id: row.Id,
     Name: row.Name,
@@ -210,6 +280,7 @@ async function loadMockCatalog(): Promise<OnecRawItem[]> {
       : row.Warehouse
         ? [
             {
+              Id: row.WarehouseId,
               Sklad: String(row.Warehouse),
               Ostatok: Number(row.Stock ?? 0) || 0,
             },
@@ -223,19 +294,29 @@ export async function fetchOnecCatalog(opts?: {
   user?: string;
   pass?: string;
   timeoutMs?: number;
-}): Promise<{ rawCount: number; products: NormalizedOnecProduct[]; raw: OnecRawItem[] }> {
+}): Promise<{
+  rawCount: number;
+  products: NormalizedOnecProduct[];
+  raw: OnecRawItem[];
+  missingIdCount: number;
+}> {
   const mock =
     process.env.ONEC_MOCK === "1" ||
     process.env.ONEC_MOCK === "true" ||
     process.env.ONEC_MOCK === "yes";
 
-  if (mock) {
-    const raw = await loadMockCatalog();
+  const finalize = (raw: OnecRawItem[]) => {
+    const missingIdCount = raw.filter((r) => !String(r.Id ?? "").trim()).length;
     return {
       rawCount: raw.length,
       products: mergeOnecItems(raw),
       raw,
+      missingIdCount,
     };
+  };
+
+  if (mock) {
+    return finalize(await loadMockCatalog());
   }
 
   const baseUrl = (opts?.baseUrl || process.env.ONEC_BASE_URL || "").replace(
@@ -256,7 +337,6 @@ export async function fetchOnecCatalog(opts?: {
   let status = 0;
   let body = "";
 
-  // Prefer verifying TLS; fall back to request-scoped insecure only on cert errors.
   try {
     const res = await httpsGetJson(url, headers, {
       timeoutMs,
@@ -293,9 +373,5 @@ export async function fetchOnecCatalog(opts?: {
     throw new Error("Ответ 1С не является массивом");
   }
 
-  return {
-    rawCount: raw.length,
-    products: mergeOnecItems(raw),
-    raw,
-  };
+  return finalize(raw);
 }

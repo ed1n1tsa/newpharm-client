@@ -68,7 +68,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    saveOtp(phone, code);
+    await saveOtp(phone, code);
     markSent(phone);
 
     return NextResponse.json({

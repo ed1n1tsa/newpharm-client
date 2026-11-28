@@ -1,5 +1,5 @@
 /**
- * Sanity check against production mergeOnecItems.
+ * Merge rules: no max price, no sum on conflicting warehouse qty.
  * Run: npx tsx scripts/test-onec-merge.mjs
  */
 import { mergeOnecItems } from "../lib/onec-catalog.ts";
@@ -40,10 +40,17 @@ function assert(cond, msg) {
 }
 
 assert(out.length === 2, "unique count 2");
-assert(rz1?.price === 250, "max price 250");
-assert(rz1?.stock === 5, "sum stock 5");
+assert(rz1?.priceConflict === true, "RZ1 price conflict");
+assert(rz1?.price === null, "RZ1 no auto price");
+assert(
+  rz1?.priceCandidates?.includes(100) && rz1?.priceCandidates?.includes(250),
+  "RZ1 candidates 100/250"
+);
+assert(rz1?.warehouses?.[0]?.conflict === true, "RZ1 warehouse conflict");
+assert(rz1?.stock === 0, "RZ1 stock excludes conflict cell");
 assert(rz1?.duplicateRows === 1, "duplicateRows 1");
 assert(rz2?.stock === 1, "rz2 stock 1");
+assert(rz2?.price === 50, "rz2 price 50");
 
 if (failed) {
   console.error(`\n${failed} assertion(s) failed`);

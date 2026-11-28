@@ -7,7 +7,10 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test:onec-merge": "tsx scripts/test-onec-merge.mjs"
+    "typecheck": "tsc --noEmit",
+    "test:onec-merge": "tsx scripts/test-onec-merge.mjs",
+    "test:onec-safe": "OTP_ALLOW_MEMORY=1 NODE_ENV=test tsx scripts/test-onec-safe-sync.mjs",
+    "test": "npm run test:onec-merge && npm run test:onec-safe"
   },
   "dependencies": {
     "@directus/sdk": "^20.0.0",
@@ -27,6 +30,7 @@
     "react-leaflet": "^5.0.0",
     "react-markdown": "^10.1.0",
     "recharts": "^3.2.1",
+    "server-only": "^0.0.1",
     "swiper": "12.1.2"
   },
   "overrides": {

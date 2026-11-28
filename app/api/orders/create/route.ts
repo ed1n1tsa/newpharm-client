@@ -189,19 +189,32 @@ export async function POST(req: NextRequest) {
     const total = goodsTotal + deliveryCost;
 
     // Ensure / refresh profile phone
-    await supabaseAdmin.from("profiles").upsert(
-      {
+    // Do not overwrite elevated roles via order create
+    const { data: existingProfile } = await supabaseAdmin
+      .from("profiles")
+      .select("id, role")
+      .eq("id", user.id)
+      .maybeSingle();
+    if (!existingProfile) {
+      await supabaseAdmin.from("profiles").insert({
         id: user.id,
         phone: customerPhone,
         full_name: customerName || user.user_metadata?.full_name || null,
         role: "client",
         email: user.email,
-        ...(deliveryType === "delivery"
-          ? { address: deliveryAddress }
-          : {}),
-      },
-      { onConflict: "id" }
-    );
+        ...(deliveryType === "delivery" ? { address: deliveryAddress } : {}),
+      });
+    } else {
+      await supabaseAdmin
+        .from("profiles")
+        .update({
+          phone: customerPhone,
+          full_name: customerName || user.user_metadata?.full_name || null,
+          email: user.email,
+          ...(deliveryType === "delivery" ? { address: deliveryAddress } : {}),
+        })
+        .eq("id", user.id);
+    }
 
     const { data: order, error: orderErr } = await supabaseAdmin
       .from("orders")

@@ -1,111 +1,157 @@
-'use client';
+'use client'
 
-import { useState } from 'react';
+import { useState } from 'react'
 
 type SyncResult = {
-  ok?: boolean;
-  dryRun?: boolean;
-  supabaseProductCount?: number;
-  supabaseWithExternalId?: number;
-  supabaseWithoutExternalId?: number;
-  onecRawCount?: number;
-  onecUniqueCount?: number;
-  onecDuplicateIdGroups?: number;
-  matchedCount?: number;
-  priceChangedCount?: number;
-  stockChangedCount?: number;
-  toInsert?: number;
-  toUpdate?: number;
-  toDeactivate?: number;
-  inserted?: number;
-  updated?: number;
-  deactivated?: number;
-  stocksUpserted?: number;
-  stocksZeroed?: number;
-  stocksRpc?: string;
-  stocksRpcError?: string;
-  legacyIdMatches?: number;
-  deactivateBlocked?: boolean;
-  partial?: boolean;
-  queueLogError?: string;
-  sampleInserts?: string[];
-  sampleUpdates?: string[];
-  sampleDeactivates?: string[];
-  error?: string;
-  details?: SyncResult;
-  products?: number;
-};
+  ok?: boolean
+  dryRun?: boolean
+  feedComplete?: boolean
+  blockReasons?: string[]
+  supabaseProductCount?: number
+  supabaseWithExternalId?: number
+  onecRawCount?: number
+  onecUniqueCount?: number
+  onecMissingIdCount?: number
+  onecDuplicateIdGroups?: number
+  matchedCount?: number
+  newCount?: number
+  missingInFeedCount?: number
+  priceChangedCount?: number
+  priceConflictCount?: number
+  stockChangedCount?: number
+  stockConflictCount?: number
+  stockCellsNew?: number
+  stockCellsChanged?: number
+  stockCellsMissing?: number
+  stockCellsUnchanged?: number
+  stockDriftCount?: number
+  unknownWarehouses?: string[]
+  toInsert?: number
+  toUpdatePrice?: number
+  toDeactivate?: number
+  deactivateBlocked?: boolean
+  stockZeroBlocked?: boolean
+  priceConflicts?: {
+    externalId: string
+    name: string
+    supabasePrice: number | null
+    candidates: number[]
+  }[]
+  stockConflicts?: {
+    externalId: string
+    warehouseName: string
+    candidates: number[]
+  }[]
+  proposedChanges?: string[]
+  sampleInserts?: string[]
+  sampleMissing?: string[]
+  error?: string
+}
 
 export default function IntegrationPage() {
-  const [loading, setLoading] = useState(false);
-  const [logs, setLogs] = useState<string[]>([]);
+  const [loading, setLoading] = useState(false)
+  const [logs, setLogs] = useState<string[]>([])
+  const [lastResult, setLastResult] = useState<SyncResult | null>(null)
 
   function pushLog(line: string) {
-    setLogs((prev) => [...prev, line]);
+    setLogs((prev) => [...prev, line])
   }
 
-  function describeResult(data: SyncResult, dryRun: boolean) {
-    const r = data.details || data;
+  function describeResult(r: SyncResult, dryRun: boolean) {
     const lines = [
-      dryRun ? '📋 Dry-run (запись в БД не выполнялась)' : '✅ Безопасный sync выполнен',
-      `Supabase: ${r.supabaseProductCount ?? '—'} (с external_id: ${r.supabaseWithExternalId ?? '—'}, без: ${r.supabaseWithoutExternalId ?? '—'})`,
-      `1С сырых строк: ${r.onecRawCount ?? '—'}`,
-      `1С уникальных Id: ${r.onecUniqueCount ?? data.products ?? '—'}`,
-      `Дубли Id в 1С (группы): ${r.onecDuplicateIdGroups ?? '—'}`,
-      `Совпадений: ${r.matchedCount ?? '—'} · цена изменится: ${r.priceChangedCount ?? 0} · остаток изменится: ${r.stockChangedCount ?? 0}`,
       dryRun
-        ? `Будет: insert ${r.toInsert ?? 0} · update ${r.toUpdate ?? 0} · deactivate ${r.toDeactivate ?? 0}`
-        : `Сделано: insert ${r.inserted ?? 0} · update ${r.updated ?? 0} · deactivate ${r.deactivated ?? 0}`,
-      `Остатки: upsert ${r.stocksUpserted ?? 0}, zeroed ${r.stocksZeroed ?? 0} · RPC: ${r.stocksRpc ?? '—'}`,
-    ];
-    if (r.legacyIdMatches) lines.push(`Legacy id matches: ${r.legacyIdMatches}`);
-    if (r.deactivateBlocked) lines.push('⛔ Массовая деактивация заблокирована — нужна ручная проверка');
-    if (r.partial) lines.push('⚠️ Частичный прогон — часть записей уже применена');
-    if (r.stocksRpcError) lines.push(`RPC warning: ${r.stocksRpcError}`);
-    if (r.queueLogError) lines.push(`Queue log: ${r.queueLogError}`);
+        ? '📋 Dry-run (запись в БД / Storage / queue / RPC не выполнялась)'
+        : '✅ Write sync',
+      `Feed complete: ${r.feedComplete ? 'yes' : 'NO'}`,
+      `Supabase: ${r.supabaseProductCount ?? '—'} (external_id: ${r.supabaseWithExternalId ?? '—'})`,
+      `1С raw: ${r.onecRawCount ?? '—'} · unique: ${r.onecUniqueCount ?? '—'} · без Id: ${r.onecMissingIdCount ?? 0} · dup groups: ${r.onecDuplicateIdGroups ?? 0}`,
+      `Match: ${r.matchedCount ?? 0} · new(inactive): ${r.newCount ?? r.toInsert ?? 0} · missing in feed: ${r.missingInFeedCount ?? 0}`,
+      `Prices: changed ${r.priceChangedCount ?? 0} · conflicts ${r.priceConflictCount ?? 0}`,
+      `Stocks cells: new ${r.stockCellsNew ?? 0} · changed ${r.stockCellsChanged ?? 0} · missing ${r.stockCellsMissing ?? 0} · unchanged ${r.stockCellsUnchanged ?? 0} · qty conflicts ${r.stockConflictCount ?? 0}`,
+      `Drift products.stock vs cells: ${r.stockDriftCount ?? 0}`,
+      `Unknown warehouses: ${(r.unknownWarehouses || []).length}`,
+      `Would deactivate: ${r.toDeactivate ?? 0}`,
+    ]
+    for (const b of r.blockReasons || []) lines.push(`⛔ ${b}`)
+    if (r.deactivateBlocked) lines.push('⛔ Деактивация заблокирована')
+    if (r.stockZeroBlocked) lines.push('⛔ Stock zero заблокирован')
+    if (r.priceConflicts?.length) {
+      lines.push('Price conflicts (sample):')
+      for (const c of r.priceConflicts.slice(0, 8)) {
+        lines.push(
+          `  ${c.externalId} ${c.name}: sb=${c.supabasePrice} candidates=${c.candidates.join('/')}`
+        )
+      }
+    }
+    if (r.unknownWarehouses?.length) {
+      lines.push('Unknown warehouses: ' + r.unknownWarehouses.slice(0, 8).join(' | '))
+    }
+    if (r.proposedChanges?.length) {
+      lines.push('Proposed: ' + r.proposedChanges.join('; '))
+    }
     if (r.sampleInserts?.length) {
-      lines.push('Примеры новых: ' + r.sampleInserts.slice(0, 3).join(' | '));
+      lines.push('New sample: ' + r.sampleInserts.slice(0, 3).join(' | '))
     }
-    if (r.sampleDeactivates?.length) {
-      lines.push('Примеры deactivate: ' + r.sampleDeactivates.slice(0, 3).join(', '));
-    }
-    return lines;
+    return lines
   }
 
   async function runSync(dryRun: boolean) {
-    setLoading(true);
-    pushLog(
-      dryRun
-        ? '🔎 Dry-run: сверка с 1С без записи…'
-        : '🚀 Безопасное обновление из 1С (фото не трогаем)…'
-    );
-
+    setLoading(true)
+    pushLog(dryRun ? '🔎 Dry-run…' : '🚀 Write sync (requires ONEC_SYNC_ENABLED=1)…')
     try {
-      const qs = dryRun ? '?dry_run=1' : '';
-      const res = await fetch(`/api/1c/sync-catalog${qs}`, { method: 'GET' });
-      const data = (await res.json()) as SyncResult;
-
+      const qs = dryRun ? '?dry_run=1' : ''
+      const res = await fetch(`/api/1c/sync-catalog${qs}`, { method: 'GET' })
+      const data = (await res.json()) as SyncResult
+      setLastResult(data)
       if (res.ok && data.ok !== false) {
-        for (const line of describeResult(data, dryRun)) pushLog(line);
+        for (const line of describeResult(data, dryRun)) pushLog(line)
       } else {
-        pushLog(`❌ Ошибка: ${data.error || 'Неизвестная ошибка'}`);
+        pushLog(`❌ ${data.error || 'Ошибка'}`)
+        for (const b of data.blockReasons || []) pushLog(`⛔ ${b}`)
       }
     } catch (err: any) {
-      pushLog(`⚠️ Ошибка соединения: ${err.message}`);
+      pushLog(`⚠️ ${err.message}`)
     } finally {
-      setLoading(false);
+      setLoading(false)
+    }
+  }
+
+  function downloadJson() {
+    if (!lastResult) return
+    const blob = new Blob([JSON.stringify(lastResult, null, 2)], {
+      type: 'application/json',
+    })
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download = 'onec-sync-report.json'
+    a.click()
+  }
+
+  async function downloadCsv() {
+    try {
+      const res = await fetch('/api/1c/sync-catalog?dry_run=1&format=csv')
+      const text = await res.text()
+      const blob = new Blob([text], { type: 'text/csv;charset=utf-8' })
+      const a = document.createElement('a')
+      a.href = URL.createObjectURL(blob)
+      a.download = 'onec-sync-dryrun.csv'
+      a.click()
+    } catch (err: any) {
+      pushLog(`CSV export error: ${err.message}`)
     }
   }
 
   return (
     <main className="p-6">
       <h1 className="text-2xl font-bold mb-2">Интеграция с 1С</h1>
-      <p className="text-sm text-gray-600 mb-6 max-w-2xl">
-        Безопасный sync: название, цена, остатки по{' '}
-        <code className="text-xs bg-gray-100 px-1 rounded">external_id_1c</code>.
-        Поле <code className="text-xs bg-gray-100 px-1 rounded">image_url</code> не
-        перезаписывается. Новые товары создаются с заглушкой фото. Товары, которых
-        нет в 1С, мягко выключаются (<code className="text-xs bg-gray-100 px-1 rounded">is_active=false</code>), не удаляются.
+      <p className="text-sm text-gray-600 mb-6 max-w-3xl">
+        Сопоставление только по <code className="text-xs bg-gray-100 px-1 rounded">external_id_1c</code>.
+        Новые товары — <code className="text-xs bg-gray-100 px-1 rounded">is_active=false</code>.
+        Цены/остатки с конфликтами не авто-резолвятся. Фото, описания, категории и
+        существующий <code className="text-xs bg-gray-100 px-1 rounded">is_active</code> не
+        перезаписываются. Запись каталога только при{' '}
+        <code className="text-xs bg-gray-100 px-1 rounded">ONEC_SYNC_ENABLED=1</code> (без
+        исключений для CMS).
       </p>
 
       <div className="flex flex-col gap-4">
@@ -119,9 +165,8 @@ export default function IntegrationPage() {
                 : 'bg-slate-700 hover:bg-slate-800 text-white'
             }`}
           >
-            {loading ? '⏳ Работаем…' : '🔎 Сначала сверка (dry-run)'}
+            {loading ? '⏳…' : '🔎 Dry-run'}
           </button>
-
           <button
             onClick={() => runSync(false)}
             disabled={loading}
@@ -131,36 +176,45 @@ export default function IntegrationPage() {
                 : 'bg-teal-600 hover:bg-teal-700 text-white'
             }`}
           >
-            {loading ? '⏳ Обновление…' : '🔄 Обновить из 1С (безопасно)'}
+            {loading ? '⏳…' : '🔄 Write sync'}
+          </button>
+          <button
+            onClick={downloadJson}
+            disabled={!lastResult}
+            className="px-4 py-2.5 rounded-lg border border-gray-300 text-sm disabled:opacity-40"
+          >
+            Export JSON
+          </button>
+          <button
+            onClick={downloadCsv}
+            className="px-4 py-2.5 rounded-lg border border-gray-300 text-sm"
+          >
+            Export CSV (dry-run)
           </button>
         </div>
 
-        <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-sm text-amber-900 max-w-2xl">
-          Доступ: войдите как CMS-админ (cookie) или передайте{' '}
-          <code className="text-xs bg-white/80 px-1 rounded">ONE_C_SECRET</code> /{' '}
-          <code className="text-xs bg-white/80 px-1 rounded">CRON_SECRET</code>.
-          Vercel Hobby: cron раз в сутки (01:00 UTC ≈ 06:00 Алматы). Запись по cron
-          только при <code className="text-xs bg-white/80 px-1 rounded">ONEC_SYNC_ENABLED=1</code>.
-          До этого — dry-run / ручной запуск из CMS.
+        <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-sm text-amber-900 max-w-3xl">
+          Нужны: CMS cookie или ONE_C_SECRET/CRON_SECRET. Для write — ещё{' '}
+          <code className="text-xs bg-white/80 px-1 rounded">ONEC_SYNC_ENABLED=1</code> и
+          baseline <code className="text-xs bg-white/80 px-1 rounded">ONEC_EXPECTED_MIN_UNIQUE</code>.
+          Склады сопоставляются по <code className="text-xs bg-white/80 px-1 rounded">warehouses.external_id_1c</code>.
         </div>
 
         <div className="bg-white border border-gray-200 rounded-lg p-4 shadow-sm">
-          <h2 className="font-semibold text-gray-700 mb-2">Логи интеграции</h2>
-          <div className="text-sm text-gray-800 space-y-1 max-h-80 overflow-y-auto">
-            {logs.length > 0 ? (
+          <h2 className="font-semibold text-gray-700 mb-2">Логи</h2>
+          <div className="text-sm text-gray-800 space-y-1 max-h-96 overflow-y-auto font-mono">
+            {logs.length ? (
               logs.map((log, i) => (
                 <p key={i} className="whitespace-pre-wrap">
                   {log}
                 </p>
               ))
             ) : (
-              <p className="text-gray-500">
-                Сначала сделайте dry-run, затем безопасное обновление.
-              </p>
+              <p className="text-gray-500">Сначала dry-run.</p>
             )}
           </div>
         </div>
       </div>
     </main>
-  );
+  )
 }
