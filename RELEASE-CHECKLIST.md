@@ -2,154 +2,110 @@
 
 Локальная проверка этой ветки не заменяет применение на hosted Supabase. Этот файл описывает порядок, который оператор выполняет сам. Агент не применяет его к Production.
 
-`ONEC_SYNC_ENABLED` остаётся `0`. Запись в 1С и реальная отправка заказов не включаются до отдельного согласования.
+`ONEC_SYNC_ENABLED` остаётся `0`. `ONEC_AUTO_DRY_RUN`, `ONEC_AUTO_WRITE` и `ONEC_ALLOW_REAL_PUSH` не включать в этом релизе.
 
 ## 1. Перед применением
 
 - Снять снимок базы Production (схема и данные) и проверить, что его можно восстановить.
-- Применять только к тому проекту Supabase, который указан в согласованных переменных. Не использовать локальный порт `54322` и не трогать другие локальные Postgres.
-- Просмотреть diff: нет `.env.local`, ключей, дампов с клиентами и одноразовых файлов.
-- На локальной копии исходной схемы уже проверены миграции `02`–`05`, затем `06`. Повторять это на Production не нужно.
+- Применять только к согласованному проекту Supabase. Не использовать локальный порт `54322`.
+- Просмотреть diff релиза: нет `.env.local`, ключей, дампов с клиентами и одноразовых файлов.
 
-## 2. Порядок миграций
+## 2. Фактическое состояние Production (на момент подготовки)
 
-В одной сессии SQL editor, каждая миграция — отдельная транзакция. Останавливаться на первой ошибке.
+Уже применены: `02`, `03`, `04`, `07`, `08`.
+Ещё нет: public-часть `05`, `06`.
 
-1. `supabase/migrations/20261128_02_auth_otp_codes.sql`
-2. `supabase/migrations/20261128_03_apply_onec_catalog_plan.sql`
-3. `supabase/migrations/20261128_04_claim_order_1c.sql`
-4. `supabase/migrations/20261128_05_rls_grants_storage.sql`
-5. `supabase/migrations/20261128_06_checkout_order.sql`
-6. `supabase/migrations/20261128_07_partial_catalog_conflicts.sql` — частичная запись каталога. Конфликт цены одного SKU не останавливает план. Массовая деактивация и обнуление остатков отклоняются функцией до любой записи, даже если выгрузка полная. Включать их отдельным флагом нельзя, пока бизнес-правило не согласовано.
-7. `supabase/migrations/20261128_08_sync_lease_and_journal.sql` — аренда блокировки на весь sync и журнал запусков. Живая аренда обязательна; строка аренды берётся `FOR UPDATE` на время применения плана. Правила конфликтов цен и остатков те же, что в `07`.
+Storage: шесть опасных политик записи сняты через Dashboard. Остались SELECT-политики. Bucket’ы публичные; запись картинок из клиентской админки в этом релизе не требуется.
 
-После `05` и после `08` перезагрузить кэш PostgREST (`NOTIFY pgrst, 'reload schema'`), если новые RPC не видны API.
+Hosted SQL Editor: `current_user = postgres`, `rolsuper = false`, владелец `storage.objects` = `supabase_storage_admin`, членства нет. `SET ROLE supabase_storage_admin` недоступен. Полный файл `20261128_05_rls_grants_storage.sql` на этом хосте **не** запускать.
 
-### Порядок переключения сайта и БД
+## 3. Порядок миграций (общий)
 
-Миграции `02`–`05`, `07`, `08` совместимы со старым приложением на Production: ужесточают RLS/Storage, добавляют RPC и журнал, но не требуют нового фронта. `06` (checkout) — нет: новый `POST /api/orders/create` и колонка `checkout_idempotency_key` должны выйти вместе.
+1. `20261128_02_auth_otp_codes.sql`
+2. `20261128_03_apply_onec_catalog_plan.sql`
+3. `20261128_04_claim_order_1c.sql`
+4. **Production:** `20261128_05_public_rls_grants.sql` (после очистки Storage в Dashboard).
+   **Локально / если сессия — владелец storage.objects:** можно `20261128_05_rls_grants_storage.sql`.
+5. `20261128_06_checkout_order.sql` — только вместе с новым приложением
+6. `20261128_07_partial_catalog_conflicts.sql`
+7. `20261128_08_sync_lease_and_journal.sql`
 
-1. Снимок БД.
-2. Применить `02`→`05`, затем `07`→`08`. Старый сайт продолжает работать; гостевое чтение складов после `05` как раз чинится (anon больше не вызывает `is_staff_admin`).
-3. Выложить это приложение (всё ещё с `ONEC_SYNC_ENABLED=0`).
-4. Сразу после деплоя применить `06` в той же сессии обслуживания, либо выкладывать код с `06` только когда `06` уже на БД.
-5. Не включать запись каталога и push заказов в этом релизе.
+После public-`05` и после `06`: `NOTIFY pgrst, 'reload schema';` если RPC не видны API.
 
-Откат: код на прежний коммит; БД — из снимка. Не оставлять новый checkout-код без `06` и наоборот.
+## 4. Storage
 
-## 3. Storage-политики и владелец `storage.objects`
+SQL Editor на hosted **не** меняет политики `storage.objects`.
 
-На hosted Supabase таблица `storage.objects` принадлежит `supabase_storage_admin`. Роль SQL editor — `postgres`, и на hosted она суперпользователь: миграция `05` сама выполняет `SET LOCAL ROLE` на владельца и применяет политики.
+1. Dashboard → Storage → Policies: убедиться, что отсутствуют
+   `Allow anyone to read 1ffihep_1|2|3`, `products_policy 1ifhysk_1|2|3`.
+2. SELECT-политики (`1ffihep_0`, `1ifhysk_0` и т.п.) можно оставить.
+3. Запись staff через `products_images_staff_write` в этом релизе не обязательна (bucket’ы публичные, админ-аплоад не требуется).
+4. Затем SQL Editor: `20261128_05_public_rls_grants.sql`. Файл в начале проверяет отсутствие шести опасных политик и падает, если они ещё есть.
 
-Локальный `postgres` Supabase CLI не суперпользователь и не член роли владельца. Тогда `05` поднимает ошибку, пока старые политики записи ещё есть, и только пишет NOTICE, если они уже сняты. Ошибку нельзя пропускать.
-
-Перед применением:
+Проверка:
 
 ```sql
-SELECT current_user,
-       r.rolsuper,
-       pg_get_userbyid(c.relowner) AS objects_owner
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
-JOIN pg_roles r ON r.rolname = current_user
-WHERE n.nspname = 'storage' AND c.relname = 'objects';
+SELECT policyname, cmd, roles
+FROM pg_policies
+WHERE schemaname = 'storage' AND tablename = 'objects'
+ORDER BY policyname;
 ```
 
-- Если `rolsuper` истинно или `current_user` совпадает с `objects_owner`, достаточно прогнать миграцию `05`.
-- Если запрос показывает владельца, а миграция завершается текстом `storage.objects is owned by ...`, остановиться. Повторить блок Storage из `05` в сессии, которая может `SET ROLE` на этого владельца (hosted SQL editor). Не выполнять блок от непривилегированного `postgres` и не считать NOTICE успехом, пока политики ниже не проверены.
+JWT anon не должен иметь INSERT в `storage.objects`.
 
-После применения должны исчезнуть политики записи:
+## 5. Точный cutover (старое приложение → 05/06 → новая версия)
 
-- `Allow anyone to read 1ffihep_1`
-- `Allow anyone to read 1ffihep_2`
-- `Allow anyone to read 1ffihep_3`
-- `products_policy 1ifhysk_1`
-- `products_policy 1ifhysk_2`
-- `products_policy 1ifhysk_3`
+Совместимость:
 
-Должны остаться публичное чтение `products_images_public_read` и запись сотрудника `products_images_staff_write`. SELECT-политики `1ffihep_0` и `1ifhysk_0` не удаляются.
-
-Проверка без service role: JWT `anon` и JWT клиента не могут `INSERT` в `storage.objects`. JWT директора может записать объект в bucket `products`.
-
-## 4. Переменные окружения
-
-Обязательны на runtime. Значения не хранить в репозитории.
-
-| Переменная | Назначение |
+| Шаг | Совместим со старым сайтом? |
 |---|---|
-| `NEXT_PUBLIC_SUPABASE_URL` | URL проекта Supabase |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Ключ браузера |
-| `SUPABASE_SERVICE_ROLE` | Сервер: OTP, заказ, CMS-файлы |
-| `OTP_PEPPER` | Хеш OTP. Без него отправка кода падает |
-| `CMS_ADMIN_USER` | Логин `/admin/homepage` |
-| `CMS_ADMIN_PASSWORD` | Пароль CMS |
-| `CMS_SESSION_SECRET` | Подпись cookie `np_cms_admin` |
-| `MOBIZON_API_KEY` | Реальные SMS. Пустой ключ даёт 503 и не вызывает Mobizon |
-| `MOBIZON_FROM` | Подпись отправителя, если нужна тарифу |
+| Public `05` (RLS/grants, legacy brands/prices/stocks) | Да |
+| Уже применённые `07`/`08` | Да (sync выключен) |
+| `06` + новый `POST /api/orders/create` | Нет — только вместе |
 
-Должны остаться выключенными до отдельного согласования:
+Порядок:
 
-| Переменная | Значение |
-|---|---|
-| `ONEC_SYNC_ENABLED` | `0` |
-| `ONEC_ALLOW_REAL_PUSH` | не задавать |
-| `ONEC_BASE_URL` | пусто, пока синхронизация не согласована |
-| `ONEC_MOCK` | `0` на hosted |
-| `ONEC_PUSH_MOCK` | `0` на hosted |
-| `MOBIZON_MOCK` | `0` или отсутствует. При `NODE_ENV=production` и при `VERCEL_ENV=production` флаг игнорируется |
-| `OTP_ALLOW_MEMORY` | `0`. В production память для OTP запрещена |
-| `OPENAI_API_KEY` | пусто, пока маршрут не нужен |
+1. Снимок БД.
+2. Подтвердить Storage (раздел 4).
+3. Применить `supabase/migrations/20261128_05_public_rls_grants.sql`. Старый сайт продолжает работать; anon теряет опасные ALL-grants на `brands` / `product_variants` / `prices` / `stocks` / `product_stocks`.
+4. `NOTIFY pgrst, 'reload schema';`
+5. Выложить новую версию приложения (`ONEC_SYNC_ENABLED=0`, без real push).
+6. Сразу в том же окне применить `20261128_06_checkout_order.sql` и снова `NOTIFY pgrst, 'reload schema';`
+   Либо сначала `06`, затем деплой — без окна, где новый checkout бьётся в БД без RPC.
+7. Не включать sync/push/SMS-mock.
 
-Для будущей синхронизации, без включения записи: `ONE_C_SECRET`, `CRON_SECRET`, `ONEC_EXPECTED_MIN_UNIQUE=4600`, `ONEC_COMPLETENESS_RATIO=0.9`.
+Откат:
 
-## 5. Проверки после релиза
+1. Вернуть приложение на прежний Production-коммит.
+2. Предпочтительно: восстановить БД из снимка.
+3. Без снимка, после остановки трафика:
+   `DROP FUNCTION public.create_checkout_order(uuid, jsonb, uuid, text, text, text, text, uuid, text);`
+   `ALTER TABLE public.orders DROP COLUMN IF EXISTS checkout_idempotency_key;`
+   вернуть `copy_cart_to_order_items` из снимка; RLS — из снимка.
+   Не возвращать anon-write в Storage.
+4. Снова проверить `ONEC_SYNC_ENABLED=0`.
 
-- Каталог и поиск открываются без сессии и не показывают неактивные товары.
-- Гость кладёт товар в корзину. Оформление требует телефон. Повтор того же `idempotency_key` не создаёт второй заказ.
-- В строке заказа цена равна `products.price`, даже если клиент передал другую цену. Количество `0` и дробное отклоняются. Количество больше остатка аптеки возвращает 409 и не оставляет шапку заказа.
-- Директор, вошедший в Supabase и в CMS, видит заказы на `/admin/orders` и товары на `/admin/products`. Ответ HTTP 200 без JWT сотрудника не считается проверкой: RLS тогда отдаёт пустой список.
-- Клиент не меняет `profiles.role` и `orders.payment_status`.
-- `POST /api/auth/phone/send` без ключа Mobizon возвращает 503 и не обращается к `api.mobizon.kz`.
-- `POST` синхронизации каталога при `ONEC_SYNC_ENABLED=0` не меняет товары. Dry-run допустим.
-- Аноним не записывает файл в Storage.
+## 6. Переменные окружения
 
-## 6. Откат
+Обязательны: `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE`, `OTP_PEPPER`, `CMS_ADMIN_USER`, `CMS_ADMIN_PASSWORD`, `CMS_SESSION_SECRET`, `MOBIZON_API_KEY`, `MOBIZON_FROM`.
 
-1. Вернуть приложение на коммит, который был в Production до этого релиза. Не откатывать код, оставив новую колонку несовместимой с предыдущим API, и наоборот: `06` и новый `POST /api/orders/create` выкладываются вместе.
-2. Базу вернуть из снимка, снятого в шаге 1. Это предпочтительный откат RLS и функций.
-3. Если снимка нет, вручную и только после остановки трафика:
-   - `DROP FUNCTION public.create_checkout_order(uuid, jsonb, uuid, text, text, text, text, uuid, text);`
-   - `ALTER TABLE public.orders DROP COLUMN IF EXISTS checkout_idempotency_key;`
-   - вернуть прежнее тело `copy_cart_to_order_items` из снимка схемы;
-   - `DROP TABLE public.auth_otp_codes, public.auth_otp_rate_limits CASCADE;`
-   - снять новые политики и `DISABLE ROW LEVEL SECURITY` только на таблицах, которые этот релиз включил, затем вернуть прежние политики из снимка.
-4. Storage-политики возвращаются из снимка тем же владельцем `storage.objects`. Не восстанавливать анонимную запись в bucket, если откат касается только приложения.
-5. После отката снова проверить `ONEC_SYNC_ENABLED=0` и отсутствие `MOBIZON_MOCK` на hosted.
+Выключены: `ONEC_SYNC_ENABLED=0`, `ONEC_AUTO_DRY_RUN=0`, `ONEC_AUTO_WRITE=0`, `ONEC_ALLOW_REAL_PUSH` не задавать, `ONEC_BASE_URL` пусто, `ONEC_MOCK=0`, `ONEC_PUSH_MOCK=0`, `MOBIZON_MOCK` отсутствует, `OTP_ALLOW_MEMORY=0`, `OPENAI_API_KEY` пусто.
 
-## 7. Автоматическое расписание каталога
+Для будущей синхронизации без записи: `ONE_C_SECRET`, `CRON_SECRET`, `ONEC_EXPECTED_MIN_UNIQUE=4600`, `ONEC_COMPLETENESS_RATIO=0.9`.
 
-Живой GET каталога занял 78.2 с. На Vercel Hobby функция обрывается через 60 с, а cron там можно поставить только раз в сутки. `vercel.json` поэтому оставляет суточный вызов `/api/1c/sync-catalog/auto`: без `ONEC_AUTO_DRY_RUN=1` он сразу отвечает 403 и к 1С не ходит. Интервал в 10 минут на Hobby не ставится.
+## 7. Проверки после релиза
 
-Надёжный вариант без платного тарифа — запускать тот же код снаружи Vercel, на машине, где процесс может работать дольше двух минут. Блокировка в Postgres общая для этого процесса и для любого другого экземпляра.
+- Каталог без сессии; неактивные товары скрыты.
+- Checkout: цена с сервера; `qty` 0 / дробное / >999 / переполнение — 400; нехватка остатка — 409 без шапки заказа; повтор `idempotency_key` не дублирует заказ; `delivery_type` NULL — 400.
+- Anon не INSERT/UPDATE/DELETE в `brands`, `prices`, `stocks`, `product_variants`, `product_stocks`.
+- Staff (JWT директора) может обновлять `products` в админке.
+- OTP без Mobizon → 503. Sync write при флаге 0 заблокирован.
 
-1. Применить миграцию `08` к той базе, куда смотрит планировщик.
-2. В окружении планировщика оставить `ONEC_SYNC_ENABLED=0` и `ONEC_AUTO_WRITE=0`.
-3. Для боевого чтения выставить `ONEC_AUTO_DRY_RUN=1`, `ONEC_MOCK=0` и реальный `ONEC_BASE_URL`. Пока dry-run не нужен, `ONEC_AUTO_DRY_RUN` оставить `0`: скрипт завершится, не вызывая 1С.
-4. Каждые 10 минут:
+## 8. Автоматическое расписание каталога
 
-```bash
-cd /path/to/newpharm-client
-node --import tsx scripts/run-catalog-auto.mjs
-```
+Живой GET ~78 с; Hobby — cron раз в сутки и лимит ~60 с. Надёжный вариант: внешний `scripts/run-catalog-auto.mjs` каждые 10 минут при `ONEC_AUTO_DRY_RUN=1`. Пока флаг 0 — скрипт и `/api/1c/sync-catalog/auto` к 1С не ходят.
 
-Пример cron: `*/10 * * * *`. Пример launchd: `StartInterval` = 600. Второй запуск в это время получает `lock_busy`, журнал пишет `skipped_locked`, каталог не меняется. Если процесс умер, аренда блокировки гаснет через 180 с, и следующий запуск её забирает. План без живой аренды функция записи отклоняет.
-
-Запись по расписанию — отдельное разрешение: `--write` срабатывает только при `ONEC_SYNC_ENABLED=1` и `ONEC_AUTO_WRITE=1` одновременно. Флаг dry-run запись не включает.
-
-Ручной dry-run в админке и `GET /api/1c/sync-catalog?dry_run=1` от этих флагов не зависят. Ручная запись по-прежнему требует только `ONEC_SYNC_ENABLED=1`.
-
-## 8. Что этим релизом не включается
+## 9. Что этим релизом не включается
 
 - Реальная синхронизация каталога и отправка заказов в 1С.
-- Переход на Next.js 16. Текущий `npm audit` для production-дерева указывает на `postcss` через `next`, а доступное исправление — мажорный Next.js 16. Это не применяется без отдельного согласования.
-- Онлайн-оплата. Её в этом изменении нет.
+- Next.js 16 / онлайн-оплата / резервирование остатков при checkout.

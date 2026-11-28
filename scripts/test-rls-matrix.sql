@@ -90,11 +90,15 @@ BEGIN
   IF seen <> 0 THEN
     RAISE EXCEPTION 'FAIL: anon can read inactive product';
   END IF;
-  UPDATE public.products SET price = 999 WHERE id = active_id;
-  GET DIAGNOSTICS updated_rows = ROW_COUNT;
-  IF updated_rows <> 0 THEN
-    RAISE EXCEPTION 'FAIL: anon updated products (% rows)', updated_rows;
-  END IF;
+  BEGIN
+    UPDATE public.products SET price = 999 WHERE id = active_id;
+    GET DIAGNOSTICS updated_rows = ROW_COUNT;
+    IF updated_rows <> 0 THEN
+      RAISE EXCEPTION 'FAIL: anon updated products (% rows)', updated_rows;
+    END IF;
+  EXCEPTION WHEN insufficient_privilege THEN
+    NULL; -- GRANT SELECT-only for anon is also correct
+  END;
   BEGIN
     INSERT INTO public.products (name, price, is_active)
     VALUES ('RLS anon insert', 1, true);
@@ -135,6 +139,20 @@ BEGIN
     SELECT count(*) INTO seen FROM public.warehouses WHERE COALESCE(is_active, true) = true;
   EXCEPTION WHEN insufficient_privilege OR OTHERS THEN
     RAISE EXCEPTION 'FAIL: anon cannot read active warehouses: %', SQLERRM;
+  END;
+
+  IF has_table_privilege('anon', 'public.brands', 'INSERT')
+     OR has_table_privilege('anon', 'public.prices', 'INSERT')
+     OR has_table_privilege('anon', 'public.stocks', 'INSERT')
+     OR has_table_privilege('anon', 'public.product_variants', 'INSERT')
+     OR has_table_privilege('anon', 'public.product_stocks', 'INSERT') THEN
+    RAISE EXCEPTION 'FAIL: anon still has INSERT on legacy catalog tables';
+  END IF;
+  BEGIN
+    INSERT INTO public.brands (name) VALUES ('rls-anon-brand-should-fail');
+    RAISE EXCEPTION 'FAIL: anon inserted brands';
+  EXCEPTION WHEN insufficient_privilege THEN
+    NULL;
   END;
 
   PERFORM set_config('role', 'postgres', true);
@@ -180,11 +198,15 @@ BEGIN
   VALUES (v_order, client_id, 'new', 'unpaid', 'pending');
 
   PERFORM set_config('role', 'authenticated', true);
-  UPDATE public.orders SET payment_status = 'paid' WHERE id = v_order;
-  GET DIAGNOSTICS updated_rows = ROW_COUNT;
-  IF updated_rows <> 0 THEN
-    RAISE EXCEPTION 'FAIL: client updated payment_status';
-  END IF;
+  BEGIN
+    UPDATE public.orders SET payment_status = 'paid' WHERE id = v_order;
+    GET DIAGNOSTICS updated_rows = ROW_COUNT;
+    IF updated_rows <> 0 THEN
+      RAISE EXCEPTION 'FAIL: client updated payment_status';
+    END IF;
+  EXCEPTION WHEN insufficient_privilege THEN
+    NULL; -- clients only have SELECT on orders
+  END;
 
   BEGIN
     INSERT INTO public.order_items (order_id, product_id, quantity, price)

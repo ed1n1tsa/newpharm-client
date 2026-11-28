@@ -449,4 +449,92 @@ BEGIN
   RAISE NOTICE 'PASS: timeout moves to needs_reconciliation and blocks retry';
 END $$;
 
+-- Checkout edge cases: NULL delivery, case-dup UUID, qty overflow, NULL stock qty.
+DO $$
+DECLARE
+  r jsonb;
+  uid uuid;
+  wid uuid;
+  pid uuid;
+  upper_id text;
+  lower_id text;
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.proname = 'create_checkout_order'
+  ) THEN
+    RAISE NOTICE 'SKIP: create_checkout_order absent';
+    RETURN;
+  END IF;
+
+  SELECT id INTO uid FROM auth.users LIMIT 1;
+  IF uid IS NULL THEN
+    RAISE EXCEPTION 'FAIL: no auth.users row for checkout edge tests';
+  END IF;
+  SELECT id INTO wid FROM public.warehouses WHERE COALESCE(is_active, true) LIMIT 1;
+  IF wid IS NULL THEN
+    RAISE EXCEPTION 'FAIL: no warehouse for checkout edge tests';
+  END IF;
+
+  INSERT INTO public.products (name, price, stock, is_active)
+  VALUES ('checkout-edge', 10, 5, true)
+  RETURNING id INTO pid;
+  INSERT INTO public.product_stocks (product_id, warehouse_id, quantity)
+  VALUES (pid, wid, NULL);
+
+  r := public.create_checkout_order(
+    uid,
+    jsonb_build_array(jsonb_build_object('product_id', pid::text, 'qty', '1')),
+    wid, NULL, NULL, 'Edge', '+77001112233', NULL, 'edge-null-deliv01'
+  );
+  IF (r->>'error') IS DISTINCT FROM 'Некорректный тип доставки' THEN
+    RAISE EXCEPTION 'FAIL: NULL delivery_type got %', r;
+  END IF;
+
+  r := public.create_checkout_order(
+    uid,
+    jsonb_build_array(jsonb_build_object('product_id', pid::text, 'qty', '1')),
+    wid, 'pickup', NULL, 'Edge', '+77001112233', NULL, 'edge-null-stock01'
+  );
+  IF (r->>'http_status')::int IS DISTINCT FROM 409 THEN
+    RAISE EXCEPTION 'FAIL: NULL stock qty should 409, got %', r;
+  END IF;
+
+  upper_id := upper(pid::text);
+  lower_id := lower(pid::text);
+  r := public.create_checkout_order(
+    uid,
+    jsonb_build_array(
+      jsonb_build_object('product_id', upper_id, 'qty', '1'),
+      jsonb_build_object('product_id', lower_id, 'qty', '1')
+    ),
+    wid, 'pickup', NULL, 'Edge', '+77001112233', NULL, 'edge-dup-case0001'
+  );
+  IF (r->>'error') IS DISTINCT FROM 'Повторяющийся товар в заказе' THEN
+    RAISE EXCEPTION 'FAIL: case-dup UUID got %', r;
+  END IF;
+
+  r := public.create_checkout_order(
+    uid,
+    jsonb_build_array(jsonb_build_object('product_id', pid::text, 'qty', '2147483648')),
+    wid, 'pickup', NULL, 'Edge', '+77001112233', NULL, 'edge-qty-overflow1'
+  );
+  IF (r->>'error') IS DISTINCT FROM 'Некорректное количество' THEN
+    RAISE EXCEPTION 'FAIL: qty overflow got %', r;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.orders
+    WHERE checkout_idempotency_key IN (
+      'edge-null-deliv01', 'edge-null-stock01', 'edge-dup-case0001', 'edge-qty-overflow1'
+    )
+  ) THEN
+    RAISE EXCEPTION 'FAIL: rejected checkout left an order';
+  END IF;
+
+  DELETE FROM public.product_stocks WHERE product_id = pid;
+  DELETE FROM public.products WHERE id = pid;
+  RAISE NOTICE 'PASS: checkout rejects NULL delivery, NULL stock, case-dup UUID, qty overflow';
+END $$;
+
 DO $$ BEGIN RAISE NOTICE '=== pg integration script finished ==='; END $$;

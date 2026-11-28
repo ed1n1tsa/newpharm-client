@@ -7,8 +7,9 @@ Versioned SQL for local review. **Do not apply to Production from the Cloud Agen
 1. `20261128_02_auth_otp_codes.sql` — OTP tables + consume/upsert/rate/cleanup RPCs (service_role only).
 2. `20261128_03_apply_onec_catalog_plan.sql` — atomic catalog apply with `pg_try_advisory_xact_lock`; uses `warehouses.external_id` (existing Production column). Drops obsolete session lock RPCs. Unique indexes use `IF NOT EXISTS`.
 3. `20261128_04_claim_order_1c.sql` — claim/finalize/reconcile/release using `orders.one_c_status` + `sent_to_1c_at` (does not overwrite `orders.status`).
-4. `20261128_05_rls_grants_storage.sql` — RLS/grants/Storage + revoke dangerous RPCs. Storage policies run only when the session owns `storage.objects` or can `SET ROLE` to that owner (hosted SQL editor superuser). Otherwise the migration raises while the old anon write policies still exist.
-5. `20261128_06_checkout_order.sql` — atomic order + items, server price, checkout idempotency key. Checkout does not copy `cart_items.price`.
+4. `20261128_05_rls_grants_storage.sql` — RLS/grants/Storage + revoke dangerous RPCs. Storage DO only when the session can act as `supabase_storage_admin`. Hosted postgres often cannot.
+4b. `20261128_05_public_rls_grants.sql` — **Production path:** public RLS/grants only. Requires the six dangerous Storage write policies already removed via Dashboard. Hardens `brands` / `product_variants` / `prices` / `stocks`.
+5. `20261128_06_checkout_order.sql` — atomic order + items, server price, checkout idempotency key. Rejects NULL `delivery_type`, NULL stock qty, case-duplicate product UUIDs, and qty outside 1–999 without int overflow.
 6. `20261128_07_partial_catalog_conflicts.sql` — catalog plan applies the non-conflicting rows. A price conflict does not abort the plan. Mass deactivation and stock zeroing are refused before any write. `conflict_count > 0` and a conflicted insert are still refused.
 7. `20261128_08_sync_lease_and_journal.sql` — lease lock for the whole sync, including the 1C GET, and the run journal. A live `lock_owner` lease is mandatory; the lease row is locked `FOR UPDATE` for the apply transaction.
 
@@ -30,7 +31,9 @@ supabase start   # or docker compose with postgres
 psql "$DATABASE_URL" -f supabase/migrations/20261128_02_auth_otp_codes.sql
 psql "$DATABASE_URL" -f supabase/migrations/20261128_03_apply_onec_catalog_plan.sql
 psql "$DATABASE_URL" -f supabase/migrations/20261128_04_claim_order_1c.sql
+# Local (owner/superuser): 05 with Storage. Production hosted: 05_public instead.
 psql "$DATABASE_URL" -f supabase/migrations/20261128_05_rls_grants_storage.sql
+# psql "$DATABASE_URL" -f supabase/migrations/20261128_05_public_rls_grants.sql
 psql "$DATABASE_URL" -f supabase/migrations/20261128_06_checkout_order.sql
 psql "$DATABASE_URL" -f supabase/migrations/20261128_07_partial_catalog_conflicts.sql
 psql "$DATABASE_URL" -f supabase/migrations/20261128_08_sync_lease_and_journal.sql

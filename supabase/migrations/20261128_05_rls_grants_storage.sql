@@ -2,6 +2,11 @@
 -- Inventory-based (frontend/backend Supabase usage, 2026-11-28).
 -- Apply AFTER 02/03/04. Do NOT apply to Production from the agent.
 --
+-- Hosted Production: postgres is often NOT a superuser and cannot SET ROLE
+-- supabase_storage_admin. On that host apply
+-- 20261128_05_public_rls_grants.sql instead (after Dashboard removed Storage
+-- write policies). Do not run this file's Storage DO there.
+--
 -- Rollback: restore DB backup or DISABLE ROW LEVEL SECURITY + re-grant prior policies.
 -- Role tests: see supabase/migrations/README.md and scripts/test-rls-matrix.sql
 
@@ -33,7 +38,8 @@ BEGIN
     'products','warehouses','product_stocks','categories','carts','cart_items',
     'orders','order_items','profiles','integration_1c_queue','integration_1c_logs',
     'doctors','doctor_schedule','doctor_complaints','appointments','procedures',
-    'certificates','nurse_calls','iv_therapy','branches','auth_otp_codes','auth_otp_rate_limits'
+    'certificates','nurse_calls','iv_therapy','branches','auth_otp_codes','auth_otp_rate_limits',
+    'brands','product_variants','prices','stocks'
   ]
   LOOP
     IF EXISTS (
@@ -57,7 +63,8 @@ BEGIN
         'products','warehouses','product_stocks','categories','carts','cart_items',
         'orders','order_items','profiles','integration_1c_queue','integration_1c_logs',
         'doctors','doctor_schedule','doctor_complaints','appointments','procedures',
-        'certificates','nurse_calls','iv_therapy','branches'
+        'certificates','nurse_calls','iv_therapy','branches',
+        'brands','product_variants','prices','stocks'
       )
   LOOP
     EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', pol.policyname, pol.tablename);
@@ -102,6 +109,43 @@ CREATE POLICY product_stocks_staff_write ON public.product_stocks
   FOR ALL TO authenticated
   USING (public.is_staff_admin())
   WITH CHECK (public.is_staff_admin());
+
+-- Legacy catalog tables (storefront uses products + product_stocks).
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='brands') THEN
+    EXECUTE $p$CREATE POLICY brands_public_read ON public.brands
+      FOR SELECT TO anon, authenticated USING (true)$p$;
+    EXECUTE $p$CREATE POLICY brands_staff_write ON public.brands
+      FOR ALL TO authenticated
+      USING (public.is_staff_admin()) WITH CHECK (public.is_staff_admin())$p$;
+  END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='product_variants') THEN
+    EXECUTE $p$CREATE POLICY product_variants_anon_read_active ON public.product_variants
+      FOR SELECT TO anon
+      USING (COALESCE(is_active, true) = true)$p$;
+    EXECUTE $p$CREATE POLICY product_variants_auth_read ON public.product_variants
+      FOR SELECT TO authenticated
+      USING (COALESCE(is_active, true) = true OR public.is_staff_admin())$p$;
+    EXECUTE $p$CREATE POLICY product_variants_staff_write ON public.product_variants
+      FOR ALL TO authenticated
+      USING (public.is_staff_admin()) WITH CHECK (public.is_staff_admin())$p$;
+  END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='prices') THEN
+    EXECUTE $p$CREATE POLICY prices_public_read ON public.prices
+      FOR SELECT TO anon, authenticated USING (true)$p$;
+    EXECUTE $p$CREATE POLICY prices_staff_write ON public.prices
+      FOR ALL TO authenticated
+      USING (public.is_staff_admin()) WITH CHECK (public.is_staff_admin())$p$;
+  END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='stocks') THEN
+    EXECUTE $p$CREATE POLICY stocks_public_read ON public.stocks
+      FOR SELECT TO anon, authenticated USING (true)$p$;
+    EXECUTE $p$CREATE POLICY stocks_staff_write ON public.stocks
+      FOR ALL TO authenticated
+      USING (public.is_staff_admin()) WITH CHECK (public.is_staff_admin())$p$;
+  END IF;
+END $$;
 
 DO $$
 BEGIN
@@ -289,13 +333,10 @@ EXCEPTION WHEN OTHERS THEN
   RAISE NOTICE 'orders sales grants skipped: %', SQLERRM;
 END $$;
 
--- Storage policies. storage.objects is owned by supabase_storage_admin on
--- hosted Supabase and on local Supabase. The dashboard SQL editor runs as
--- postgres, which is superuser there and can SET ROLE to the owner.
--- Local CLI postgres is not that owner and is not superuser: this block then
--- raises while the old anon write policies still exist, and skips only after
--- they are already gone. Do not apply it against Production from the agent.
--- Operator steps are in RELEASE-CHECKLIST.md.
+-- Storage policies. storage.objects is owned by supabase_storage_admin.
+-- Hosted SQL Editor postgres is typically NOT a superuser and cannot SET ROLE
+-- to that owner — use Dashboard for Storage, then 05_public_rls_grants.sql.
+-- This DO runs only when the session can act as the table owner.
 DO $$
 DECLARE
   obj_owner name;
@@ -367,11 +408,53 @@ BEGIN
   $p$;
 END $$;
 
+-- anon: read-only catalog. authenticated mutations are gated by is_staff_admin RLS.
+REVOKE ALL ON TABLE public.products FROM PUBLIC, anon, authenticated;
 GRANT SELECT ON TABLE public.products TO anon, authenticated;
+GRANT INSERT, UPDATE, DELETE ON TABLE public.products TO authenticated;
+REVOKE ALL ON TABLE public.warehouses FROM PUBLIC, anon, authenticated;
 GRANT SELECT ON TABLE public.warehouses TO anon, authenticated;
+GRANT INSERT, UPDATE, DELETE ON TABLE public.warehouses TO authenticated;
+REVOKE ALL ON TABLE public.product_stocks FROM PUBLIC, anon, authenticated;
 GRANT SELECT ON TABLE public.product_stocks TO anon, authenticated;
+GRANT INSERT, UPDATE, DELETE ON TABLE public.product_stocks TO authenticated;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='brands') THEN
+    EXECUTE 'REVOKE ALL ON TABLE public.brands FROM PUBLIC, anon, authenticated';
+    EXECUTE 'GRANT SELECT ON TABLE public.brands TO anon, authenticated';
+    EXECUTE 'GRANT INSERT, UPDATE, DELETE ON TABLE public.brands TO authenticated';
+  END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='product_variants') THEN
+    EXECUTE 'REVOKE ALL ON TABLE public.product_variants FROM PUBLIC, anon, authenticated';
+    EXECUTE 'GRANT SELECT ON TABLE public.product_variants TO anon, authenticated';
+    EXECUTE 'GRANT INSERT, UPDATE, DELETE ON TABLE public.product_variants TO authenticated';
+  END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='prices') THEN
+    EXECUTE 'REVOKE ALL ON TABLE public.prices FROM PUBLIC, anon, authenticated';
+    EXECUTE 'GRANT SELECT ON TABLE public.prices TO anon, authenticated';
+    EXECUTE 'GRANT INSERT, UPDATE, DELETE ON TABLE public.prices TO authenticated';
+  END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='stocks') THEN
+    EXECUTE 'REVOKE ALL ON TABLE public.stocks FROM PUBLIC, anon, authenticated';
+    EXECUTE 'GRANT SELECT ON TABLE public.stocks TO anon, authenticated';
+    EXECUTE 'GRANT INSERT, UPDATE, DELETE ON TABLE public.stocks TO authenticated';
+  END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='categories') THEN
+    EXECUTE 'REVOKE ALL ON TABLE public.categories FROM PUBLIC, anon, authenticated';
+    EXECUTE 'GRANT SELECT ON TABLE public.categories TO anon, authenticated';
+    EXECUTE 'GRANT INSERT, UPDATE, DELETE ON TABLE public.categories TO authenticated';
+  END IF;
+END $$;
+
+REVOKE ALL ON TABLE public.carts FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.carts TO authenticated;
+REVOKE ALL ON TABLE public.cart_items FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.cart_items TO authenticated;
+REVOKE ALL ON TABLE public.orders FROM PUBLIC, anon, authenticated;
 GRANT SELECT ON TABLE public.orders TO authenticated;
+REVOKE ALL ON TABLE public.order_items FROM PUBLIC, anon, authenticated;
 GRANT SELECT ON TABLE public.order_items TO authenticated;
+REVOKE ALL ON TABLE public.profiles FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE ON TABLE public.profiles TO authenticated;

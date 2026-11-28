@@ -72,7 +72,7 @@ BEGIN
   IF p_customer_phone IS NULL OR length(p_customer_phone) < 11 THEN
     RETURN jsonb_build_object('ok', false, 'http_status', 400, 'error', 'Укажите телефон');
   END IF;
-  IF p_delivery_type NOT IN ('pickup', 'delivery') THEN
+  IF p_delivery_type IS NULL OR p_delivery_type NOT IN ('pickup', 'delivery') THEN
     RETURN jsonb_build_object('ok', false, 'http_status', 400, 'error', 'Некорректный тип доставки');
   END IF;
   IF p_delivery_type = 'delivery' AND coalesce(btrim(p_delivery_address), '') = '' THEN
@@ -86,7 +86,7 @@ BEGIN
   IF (
     SELECT count(*) FROM jsonb_array_elements(p_items)
   ) IS DISTINCT FROM (
-    SELECT count(DISTINCT e->>'product_id') FROM jsonb_array_elements(p_items) e
+    SELECT count(DISTINCT lower(e->>'product_id')) FROM jsonb_array_elements(p_items) e
   ) THEN
     RETURN jsonb_build_object('ok', false, 'http_status', 400, 'error', 'Повторяющийся товар в заказе');
   END IF;
@@ -139,7 +139,8 @@ BEGIN
        OR (v_item->>'product_id') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
       RETURN jsonb_build_object('ok', false, 'http_status', 400, 'error', 'Некорректный товар');
     END IF;
-    IF (v_item->>'qty') IS NULL OR (v_item->>'qty') !~ '^[0-9]+$' THEN
+    -- Cap digits before ::integer so values above int4 do not raise 22P02.
+    IF (v_item->>'qty') IS NULL OR (v_item->>'qty') !~ '^[0-9]{1,3}$' THEN
       RETURN jsonb_build_object('ok', false, 'http_status', 400, 'error', 'Некорректное количество');
     END IF;
     v_product_id := (v_item->>'product_id')::uuid;
@@ -170,7 +171,7 @@ BEGIN
     FROM public.product_stocks
     WHERE product_id = v_product_id AND warehouse_id = p_warehouse_id
     FOR UPDATE;
-    IF NOT FOUND THEN
+    IF NOT FOUND OR v_available IS NULL THEN
       v_available := 0;
     END IF;
     IF v_qty > v_available THEN
