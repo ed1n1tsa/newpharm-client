@@ -4,6 +4,9 @@ import ChartSales from './ChartSales'
 
 export default async function DirectorPage() {
   const supabase = await supabaseServer()
+  const {
+    data: { user },
+  } = await supabase.auth.getUser()
 
   // === Подсчёт заказов ===
   const { count: ordersCurrent } = await supabase
@@ -24,20 +27,22 @@ export default async function DirectorPage() {
 
   // === Подсчёт выручки (только оплаченные) ===
   const { data: revenueCurrData } = await supabase.rpc('orders_sales_period', { days: 30 })
-  const currentRevenue = revenueCurrData?.reduce(
-    (sum: number, i: any) => sum + Number(i.total_sum),
-    0
-  )
+  const currentRevenue =
+    revenueCurrData?.reduce(
+      (sum: number, i: any) => sum + Number(i.total_sum),
+      0
+    ) ?? 0
 
   const { data: revenuePrevData } = await supabase.rpc('orders_sales_period', { days: 60 })
   const prevRevenuePart = revenuePrevData?.filter((i: any) => {
     const diffDays = (Date.now() - new Date(i.day).getTime()) / (1000 * 3600 * 24)
     return diffDays > 30 && diffDays <= 60
   })
-  const prevRevenue = prevRevenuePart?.reduce(
-    (sum: number, i: any) => sum + Number(i.total_sum),
-    0
-  )
+  const prevRevenue =
+    prevRevenuePart?.reduce(
+      (sum: number, i: any) => sum + Number(i.total_sum),
+      0
+    ) ?? 0
 
   const revenueChange =
     prevRevenue && prevRevenue > 0
@@ -110,6 +115,12 @@ export default async function DirectorPage() {
         <p className="text-gray-600 mt-1">
           Ключевые показатели бизнеса на основе данных Supabase.
         </p>
+        {!user && (
+          <p className="mt-2 text-sm text-red-600">
+            Сессия Supabase не найдена. Cookie CMS открывает страницу, но RLS
+            скрывает заказы без входа сотрудника.
+          </p>
+        )}
       </header>
 
       {/* Карточки */}

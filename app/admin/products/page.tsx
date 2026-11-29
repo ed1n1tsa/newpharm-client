@@ -20,6 +20,18 @@ export default async function ProductsPage({
     data: { user },
   } = await supabase.auth.getUser()
 
+  if (!user) {
+    return (
+      <section className="space-y-4">
+        <h1 className="text-2xl font-semibold text-teal-700">Товары</h1>
+        <p className="text-red-600">
+          Сессия Supabase не найдена. Cookie CMS открывает страницу, но RLS
+          не отдаёт каталог без входа сотрудника.
+        </p>
+      </section>
+    )
+  }
+
   const { data: profile } = await supabase
     .from('profiles')
     .select('role')

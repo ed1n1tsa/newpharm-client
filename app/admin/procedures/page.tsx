@@ -1,12 +1,7 @@
 'use client'
 import { useState, useEffect, Fragment } from 'react'
-import { createClient } from '@supabase/supabase-js'
 import { Dialog, Transition } from '@headlessui/react'
-
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-)
+import { supabase } from '@/lib/supabase-browser'
 
 export default function ProceduresPage() {
   const [procedures, setProcedures] = useState<any[]>([])

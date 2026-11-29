@@ -1,30 +1,51 @@
-import { NextResponse } from 'next/server'
-import { supabaseAdmin } from '@/lib/supabase-admin'
+import { NextRequest, NextResponse } from "next/server";
+import { authorizeOnecSync } from "@/lib/onec-sync-auth";
+import { assertOnecWriteAllowed } from "@/lib/onec-sync-gate";
 
-const ONE_C_URL =
-  'https://ws3.smartsystem.kz/APT_NEWPHARM/hs/counterparties/counterparties_list'
-const ONE_C_AUTH =
-  'Basic ' + Buffer.from('bot_ai:40zuduH').toString('base64')
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
-export async function GET() {
-  try {
-    console.log('📡 Загружаем данные из 1С...')
-    const res = await fetch(ONE_C_URL, { headers: { Authorization: ONE_C_AUTH } })
-    if (!res.ok) throw new Error(`Ошибка запроса: ${res.statusText}`)
+/**
+ * Legacy stocks RPC path — write blocked unless ONEC_SYNC_ENABLED=1.
+ * Prefer /api/1c/sync-catalog for safe per-cell updates.
+ */
+export async function GET(req: NextRequest) {
+  const auth = await authorizeOnecSync(req);
+  if (!auth.ok) {
+    return NextResponse.json(
+      { success: false, error: auth.error },
+      { status: auth.status }
+    );
+  }
 
-    const json = await res.json()
-    console.log(`📦 Получено ${json.length} товаров от 1С`)
+  const dryRun =
+    req.nextUrl.searchParams.get("dry_run") === "1" ||
+    req.nextUrl.searchParams.get("dryRun") === "true";
 
-    // 💾 Вызываем твою SQL-функцию
-    const { error } = await supabaseAdmin.rpc('update_stocks_from_1c', { json_data: json })
-    if (error) throw error
-
+  if (dryRun) {
     return NextResponse.json({
       success: true,
-      message: `✅ Обновление успешно завершено (${json.length} позиций).`,
-    })
-  } catch (err: any) {
-    console.error('❌ Ошибка обновления:', err.message)
-    return NextResponse.json({ success: false, error: err.message }, { status: 500 })
+      dryRun: true,
+      message:
+        "Dry-run: используйте /api/1c/sync-catalog?dry_run=1 для полного отчёта. Этот legacy RPC путь не пишет данные в dry-run.",
+    });
   }
+
+  const gate = assertOnecWriteAllowed();
+  if (!gate.ok) {
+    return NextResponse.json(
+      { success: false, error: gate.error },
+      { status: gate.status }
+    );
+  }
+
+  return NextResponse.json(
+    {
+      success: false,
+      error:
+        "Legacy /api/1c/update-stocks отключён. Используйте /api/1c/sync-catalog при ONEC_SYNC_ENABLED=1.",
+      deprecated: true,
+    },
+    { status: 410 }
+  );
 }

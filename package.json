@@ -4,9 +4,14 @@
   "private": true,
   "scripts": {
     "dev": "next dev --turbopack",
-    "build": "set NEXT_DISABLE_ESLINT=1 && next build",
+    "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "typecheck": "tsc --noEmit",
+    "test:onec-merge": "tsx scripts/test-onec-merge.mjs",
+    "test:onec-safe": "OTP_ALLOW_MEMORY=1 NODE_ENV=test tsx scripts/test-onec-safe-sync.mjs",
+    "test:pg": "echo 'Requires local Postgres: psql $DATABASE_URL -f scripts/test-rls-matrix.sql && psql $DATABASE_URL -f scripts/test-pg-integration.sql'",
+    "test": "npm run test:onec-merge && npm run test:onec-safe"
   },
   "dependencies": {
     "@directus/sdk": "^20.0.0",
@@ -19,15 +24,19 @@
     "keen-slider": "^6.8.6",
     "leaflet": "^1.9.4",
     "lucide-react": "^0.525.0",
-    "next": "15.3.5",
-    "node-telegram-bot-api": "^0.66.0",
+    "next": "15.5.29",
     "openai": "^6.5.0",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0",
+    "react": "19.1.10",
+    "react-dom": "19.1.10",
     "react-leaflet": "^5.0.0",
     "react-markdown": "^10.1.0",
     "recharts": "^3.2.1",
-    "swiper": "^11.2.10"
+    "server-only": "^0.0.1",
+    "swiper": "12.1.2"
+  },
+  "overrides": {
+    "form-data": "4.0.6",
+    "tar": "7.5.24"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3",
@@ -38,9 +47,10 @@
     "@types/react-dom": "^19",
     "autoprefixer": "^10.4.21",
     "eslint": "^9",
-    "eslint-config-next": "15.3.5",
+    "eslint-config-next": "15.5.29",
     "postcss": "^8.5.6",
     "tailwindcss": "^3.4.1",
+    "tsx": "^4.23.15",
     "typescript": "^5"
   }
 }
